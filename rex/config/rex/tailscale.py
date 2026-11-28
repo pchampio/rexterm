@@ -369,6 +369,7 @@ class Popup:
         para('Tailscale connect', BOLD)
         lines.append('')
         qr_text = ''
+        qr_payload = ''  # What the QR code holds, when not qr_text.
         self.copy_text = ''
         if self.status is None and self.error:
             para('The Rex server does not answer:', RED)
@@ -396,6 +397,10 @@ class Popup:
         elif state == 'running' and https.get('state') == 'available' and https.get('url'):
             url = https['url']
             qr_text = self.copy_text = url
+            # The server's name without https://: a phone camera offers to
+            # copy it rather than open it in the browser (Rex apps accept
+            # the bare name and try HTTPS first).
+            qr_payload = url.split('://', 1)[-1].rstrip('/')
             if s.get('allow_tailnet_members'):
                 who, signed = 'anyone your tailnet\'s access rules allow may', 'to this tailnet'
             else:
@@ -417,7 +422,7 @@ class Popup:
             connected += [client_line(c) for c in self.clients]
         if qr_text:
             lines.append('')
-            qr, qr_width = qr_lines(qr_text)
+            qr, qr_width = qr_lines(qr_payload or qr_text)
             room = rows - len(lines) - 5 - (len(qr_text) // width)
             # The QR code goes first. When the list of apps leaves it no
             # room, the apps go on one line: the names, without a blank line.
