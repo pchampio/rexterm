@@ -210,6 +210,10 @@ function M.apply(config, wezterm, module_dir)
       tailscale=popup('Tailscale',{'python3','-c',script,os.getenv('REX_TAILSCALE_TEST_REX') or ''},.5,.85)
     end
   end
+  -- A click on the Tailscale button of the right status (status.lua).
+  wezterm.on('rex-tailscale',function(w,p)
+    if tailscale and context(p) then perform(w,p,tailscale) end
+  end)
   local function hide_or_detach(w,p)
     local c=context(p)
     -- An agent shell: take the popup away, the command keeps running.

@@ -648,6 +648,12 @@ impl super::TermWindow {
         context: &dyn WindowOps,
     ) {
         self.last_ui_item.replace(item.clone());
+        if let (UIItemType::TabBar(TabBarItem::RightStatus), WMEK::Press(MousePress::Left)) = (&item.item_type, &event.kind) {
+            // The status text ends at the item's right end.
+            let cell = self.render_metrics.cell_size.width.max(1) as isize;
+            let from_right = ((item.x + item.width) as isize - 1 - event.coords.x as isize).max(0) / cell;
+            crate::scripting::guiwin::set_right_status_click(self.mux_window_id, from_right as usize);
+        }
         match item.item_type {
             UIItemType::TabBar(item) => {
                 self.mouse_event_tab_bar(item, event, context);

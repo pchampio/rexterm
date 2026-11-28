@@ -70,6 +70,7 @@ local tiles={
   ["rustup"]="cargo",
   ["ssh"]="mosh",
   ["swift"]="swift",
+  ["tailscale"]="tailscale",
   ["tig"]="tig",
   ["tmux"]="tmux",
   ["top"]="btop",

@@ -151,8 +151,8 @@ function M.apply(config, wezterm, module_dir)
     end
   end
   -- Built-in Tailscale of the pane's Rex server, for the bottom-right
-  -- indicator: the Tailscale mark and the number of apps connected over the
-  -- tailnet. Asked at most every 5 s (server.status, then client.list while
+  -- Tailscale button: the number of apps connected over the tailnet (text
+  -- '0', '1'...), 'sign in', or '' when Tailscale is off. Asked at most every 5 s (server.status, then client.list while
   -- Tailscale runs), kept per Rex domain. REX_TAILSCALE_TEST_STATUS names a
   -- JSON file {tailscale=..., clients=...} that tests use instead.
   local function tailscale_indicator(pane,c)
@@ -179,9 +179,9 @@ function M.apply(config, wezterm, module_dir)
         local who=client.principal or {}
         if who.transport=='tailscale' and client.connection_state~='lost' then count=count+1 end
       end
-      text='⋮⋮⋮ '..count
+      text=tostring(count)
     elseif type(ts)=='table' and (ts.state=='needs_login' or ts.state=='needs_machine_approval') then
-      text='⋮⋮⋮ SIGN IN'
+      text='sign in'
     end
     cache[key]={time=os.time(),text=text};wezterm.GLOBAL.rex_tailscale=cache
     return text
@@ -271,7 +271,19 @@ function M.apply(config, wezterm, module_dir)
   end
   -- A click on the agent button opens the panel (another click closes it);
   -- prefix l too (workflow.lua).
-  wezterm.on('right-status-click',shell_menu)
+  -- The right status holds two buttons: Tailscale, then the agents at the
+  -- right end. update-status keeps where each one is (cells from the right
+  -- end); a click on the Tailscale button opens prefix a T (workflow.lua).
+  wezterm.on('right-status-click',function(window,pane)
+    local ok,cell=pcall(function()return window:right_status_click()end)
+    local buttons=(wezterm.GLOBAL.rex_status_buttons or {})[tostring(window:window_id())]
+    local ts=buttons and buttons.tailscale
+    if ok and cell and ts and cell>=ts[1] and cell<=ts[2] then
+      wezterm.emit('rex-tailscale',window,pane)
+    else
+      shell_menu(window,pane)
+    end
+  end)
   wezterm.on('rex-agent-panel',shell_menu)
   wezterm.on('update-status', function(window, pane)
     local messages=wezterm.GLOBAL.rex_messages or {}
@@ -324,7 +336,6 @@ function M.apply(config, wezterm, module_dir)
     local zoom_ok,zoomed=pcall(function()return tab and tab:is_zoomed()end)
     if zoom_ok and zoomed then indicators[#indicators+1]='↗ ZOOM' end
     local tailscale=ok and c and tailscale_indicator(pane,c) or ''
-    if tailscale~='' then indicators[#indicators+1]=tailscale end
     local right=wezterm.truncate_right(text,width)
     if #indicators>0 then right=right..'  '..table.concat(indicators,'  ') end
     -- A list that still has shells can be stale (an agent was killed).
@@ -376,12 +387,27 @@ function M.apply(config, wezterm, module_dir)
       add(shell.agent)
       if shell.running~=false and (shell.state or 'running')=='running' then running=running+1 end
     end
+    -- The Tailscale button, left of the agents: its tile on a rounded
+    -- button, then the number of connected apps (or "sign in").
+    local agents_width=0
+    if #stack>0 then agents_width=(icons and icons.width(#stack) or 8)+(running>0 and #(' '..tostring(running)..' ') or 0) end
+    local buttons={}
+    if tailscale~='' then
+      local count=' '..tailscale..' '
+      items[#items+1]={Text=icons and icons.cells({'tailscale'},3,true) or ' ts '}
+      items[#items+1]={Foreground={Color='#586e75'}};items[#items+1]={Text=count}
+      buttons.tailscale={agents_width,agents_width+(icons and 3 or 4)+#count-1}
+    end
     -- Outside Rex too: the agents of the tab show (no agent panel there).
     if #stack>0 then
       items[#items+1]={Text=icons and icons.cells(stack,icons.width(#stack),true) or ' agents '}
       if running>0 then items[#items+1]={Foreground={Color='#586e75'}};items[#items+1]={Text=' '..tostring(running)..' '} end
+      buttons.agents={0,agents_width-1}
     end
-    window:set_right_status((right~='' or #stack>0) and wezterm.format(items) or '')
+    local all_buttons=wezterm.GLOBAL.rex_status_buttons or {}
+    all_buttons[tostring(window:window_id())]=next(buttons) and buttons or nil
+    wezterm.GLOBAL.rex_status_buttons=all_buttons
+    window:set_right_status((right~='' or #stack>0 or tailscale~='') and wezterm.format(items) or '')
   end)
   -- The name of a process. Claude Code runs a binary named after its
   -- version (~/.local/share/claude/versions/2.1.326): use the program's

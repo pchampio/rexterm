@@ -14,6 +14,17 @@ use wezterm_dynamic::{FromDynamic, ToDynamic};
 use wezterm_toast_notification::ToastNotification;
 use window::{Connection, ConnectionOps, DeadKeyStatus, WindowOps, WindowState};
 
+/// Where the last click on the right status landed, in cells from its right
+/// end, for each window: the status holds several buttons (Tailscale, the
+/// agents), and `right-status-click` handlers ask which one.
+pub static RIGHT_STATUS_CLICK: std::sync::Mutex<Vec<(MuxWindowId, usize)>> = std::sync::Mutex::new(Vec::new());
+
+pub fn set_right_status_click(window: MuxWindowId, from_right: usize) {
+    let mut clicks = RIGHT_STATUS_CLICK.lock().unwrap();
+    clicks.retain(|(w, _)| *w != window);
+    clicks.push((window, from_right));
+}
+
 #[derive(Clone)]
 pub struct GuiWin {
     pub mux_window_id: MuxWindowId,
@@ -111,6 +122,12 @@ impl UserData for GuiWin {
                 window.set_marked_pane(id);
             })));
             Ok(())
+        });
+        // The cell of the last right-status click, counted from the status's
+        // right end (0 is the last cell), or nil.
+        methods.add_method("right_status_click", |_, this, _: ()| {
+            Ok(RIGHT_STATUS_CLICK.lock().unwrap().iter()
+                .find(|(w, _)| *w == this.mux_window_id).map(|(_, c)| *c))
         });
         methods.add_method("set_tab_bar_rule", |_, this, enabled: bool| {
             this.window.notify(TermWindowNotif::SetTabBarRule(enabled));
