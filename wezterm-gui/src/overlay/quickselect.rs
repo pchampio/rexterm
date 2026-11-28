@@ -279,6 +279,10 @@ struct QuickSelectRenderable {
     /// The URL of each hyperlink match, by its start.
     links: HashMap<(StableRowIndex, usize), String>,
     selection: String,
+    /// The label just typed: for a moment, before the overlay closes, every
+    /// match with that label (the same text, also off the first match) shows
+    /// as selected, and the others go.
+    chosen: Option<String>,
 
     viewport: Option<StableRowIndex>,
     last_bar_pos: Option<StableRowIndex>,
@@ -344,6 +348,7 @@ impl QuickSelectOverlay {
             delegate: Arc::clone(pane),
             pattern,
             selection: "".to_string(),
+            chosen: None,
             results: vec![],
             by_line: HashMap::new(),
             by_label: HashMap::new(),
@@ -423,6 +428,10 @@ impl Pane for QuickSelectOverlay {
 
     fn key_down(&self, key: KeyCode, mods: KeyModifiers) -> anyhow::Result<()> {
         let mods = mods.remove_positional_mods();
+        // A label was typed: the overlay only shows its matches, then closes.
+        if self.renderer.lock().chosen.is_some() {
+            return Ok(());
+        }
         match (key, mods) {
             (KeyCode::Escape, KeyModifiers::NONE) => self.renderer.lock().close(),
             // CLICK COPY has no labels to type: q leaves it, as q leaves
@@ -499,7 +508,7 @@ impl Pane for QuickSelectOverlay {
                 let paste = lowered != r.selection;
                 if let Some(result_index) = r.by_label.get(&lowered).cloned() {
                     r.select_and_copy_match_number(result_index, paste);
-                    r.close();
+                    r.show_chosen(lowered);
                 } else {
                     r.recompute_results();
                 }
@@ -662,6 +671,12 @@ impl Pane for QuickSelectOverlay {
                         line.clear_appdata();
                     } else if let Some(matches) = self.renderer.by_line.get(&stable_idx) {
                         for m in matches {
+                            if let Some(chosen) = &self.renderer.chosen {
+                                if &m.label == chosen {
+                                    paint_chosen(line.cells_mut_for_attr_changes_only(), m.range.clone(), &colors);
+                                }
+                                continue;
+                            }
                             if !label_matches_selection(&m.label, &lowered_prefix) {
                                 // Skip displaying this label, it doesn't match the current filter.
                                 continue;
@@ -742,6 +757,12 @@ impl Pane for QuickSelectOverlay {
                 renderer.last_bar_pos = Some(search_row);
             } else if let Some(matches) = renderer.by_line.get(&stable_idx) {
                 for m in matches {
+                    if let Some(chosen) = &renderer.chosen {
+                        if &m.label == chosen {
+                            paint_chosen(line.cells_mut_for_attr_changes_only(), m.range.clone(), &colors);
+                        }
+                        continue;
+                    }
                     // highlight
                     for cell_idx in m.range.clone() {
                         if let Some(cell) = line.cells_mut_for_attr_changes_only().get_mut(cell_idx)
@@ -789,6 +810,33 @@ impl Pane for QuickSelectOverlay {
 
     fn get_dimensions(&self) -> RenderableDimensions {
         self.delegate.get_dimensions()
+    }
+}
+
+/// A chosen match: the selection colors (reverse video without them). A
+/// transparent selection_fg ("none") keeps the text's own color.
+fn paint_chosen(cells: &mut [Cell], range: Range<usize>, colors: &config::Palette) {
+    let color = |c: &Option<config::RgbaColor>| {
+        c.clone().map(termwiz::color::SrgbaTuple::from).filter(|c| c.3 > 0.0)
+            .map(ColorAttribute::TrueColorWithDefaultFallback)
+    };
+    let (fg, bg) = (color(&colors.selection_fg), color(&colors.selection_bg));
+    for i in range {
+        if let Some(cell) = cells.get_mut(i) {
+            let attrs = cell.attrs_mut();
+            match bg {
+                Some(bg) => {
+                    attrs.set_background(bg).set_reverse(false);
+                    if let Some(fg) = fg {
+                        attrs.set_foreground(fg);
+                    }
+                }
+                None => {
+                    attrs.set_reverse(true);
+                }
+            }
+            attrs.set_intensity(Intensity::Bold);
+        }
     }
 }
 
@@ -899,6 +947,24 @@ impl QuickSelectRenderable {
 
     fn close(&self) {
         TermWindow::schedule_cancel_overlay_for_pane(self.window.clone(), self.delegate.pane_id());
+    }
+
+    /// After a label: show all the matches with that label as selected (a
+    /// URL that shows twice on the screen lights up twice), for as long as
+    /// the chosen match stays selected (half a second), then close.
+    fn show_chosen(&mut self, label: String) {
+        self.chosen = Some(label);
+        let rows: Vec<StableRowIndex> = self.by_line.keys().copied().collect();
+        for row in rows {
+            self.dirty_results.add(row);
+        }
+        let window = self.window.clone();
+        let pane_id = self.delegate.pane_id();
+        promise::spawn::spawn(async move {
+            smol::Timer::after(std::time::Duration::from_millis(500)).await;
+            TermWindow::schedule_cancel_overlay_for_pane(window, pane_id);
+        })
+        .detach();
     }
 
     fn set_viewport(&self, row: Option<StableRowIndex>) {

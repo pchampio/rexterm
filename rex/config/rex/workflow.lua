@@ -121,17 +121,20 @@ function M.apply(config, wezterm, module_dir)
     end
   end
   local flashes={}
-  local function copy(desktop,leave)
+  local function copy(to_desktop,leave)
     return callback(function(w,p)
       local text=w:get_selection_text_for_pane(p)
       if not text or text=='' then return end
       local c=context(p)
+      -- Without a Rex session there is no session buffer: y and c copy to
+      -- the system clipboard, as Y and C do.
+      local desktop=to_desktop or not c
       if c and not desktop then
         local buffers=wezterm.GLOBAL.rex_buffers or {}
         buffers[c.buffer_key]=text;wezterm.GLOBAL.rex_buffers=buffers
         buffer_set(p,text)
       end
-      if not c and not desktop then wezterm.GLOBAL.rex_local_buffer=text end
+      if not c then wezterm.GLOBAL.rex_local_buffer=text end
       if desktop then perform(w,p,act.CopyTo('ClipboardAndPrimarySelection')) end
       local id=w:window_id();local token={};flashes[id]=token
       perform(w,p,act.SetSelectionStyle{bold=true,underline=true,duration_milliseconds=250,
