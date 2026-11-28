@@ -150,6 +150,42 @@ function M.apply(config, wezterm, module_dir)
       if valid and remote then return peer,remote end
     end
   end
+  -- Built-in Tailscale of the pane's Rex server, for the bottom-right
+  -- indicator: the Tailscale mark and the number of apps connected over the
+  -- tailnet. Asked at most every 5 s (server.status, then client.list while
+  -- Tailscale runs), kept per Rex domain. REX_TAILSCALE_TEST_STATUS names a
+  -- JSON file {tailscale=..., clients=...} that tests use instead.
+  local function tailscale_indicator(pane,c)
+    local cache=wezterm.GLOBAL.rex_tailscale or {}
+    local key=tostring(c.domain_id)
+    local entry=cache[key]
+    if entry and os.time()-entry.time<5 then return entry.text end
+    local test=os.getenv('REX_TAILSCALE_TEST_STATUS')
+    local function ask(method)
+      if test then
+        local file=io.open(test);if not file then return nil end
+        local data=wezterm.json_parse(file:read('*a'));file:close()
+        return method=='server.status' and {tailscale=data.tailscale} or {clients=data.clients}
+      end
+      return pane:rex_call(method,{})
+    end
+    local text=''
+    local ok,status=pcall(ask,'server.status')
+    local ts=ok and type(status)=='table' and status.tailscale
+    if type(ts)=='table' and ts.state=='running' then
+      local okc,listed=pcall(ask,'client.list')
+      local count=0
+      for _,client in ipairs(okc and type(listed)=='table' and listed.clients or {}) do
+        local who=client.principal or {}
+        if who.transport=='tailscale' and client.connection_state~='lost' then count=count+1 end
+      end
+      text='⋮⋮⋮ '..count
+    elseif type(ts)=='table' and (ts.state=='needs_login' or ts.state=='needs_machine_approval') then
+      text='⋮⋮⋮ SIGN IN'
+    end
+    cache[key]={time=os.time(),text=text};wezterm.GLOBAL.rex_tailscale=cache
+    return text
+  end
   local function refresh_shells(pane,c)
     local ok,list=pcall(function()return pane:rex_call('wezterm.agent_shells')end)
     if not ok or type(list)~='table' then return end
@@ -287,6 +323,8 @@ function M.apply(config, wezterm, module_dir)
     local tab=active_tab(window)
     local zoom_ok,zoomed=pcall(function()return tab and tab:is_zoomed()end)
     if zoom_ok and zoomed then indicators[#indicators+1]='↗ ZOOM' end
+    local tailscale=ok and c and tailscale_indicator(pane,c) or ''
+    if tailscale~='' then indicators[#indicators+1]=tailscale end
     local right=wezterm.truncate_right(text,width)
     if #indicators>0 then right=right..'  '..table.concat(indicators,'  ') end
     -- A list that still has shells can be stale (an agent was killed).

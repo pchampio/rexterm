@@ -17,6 +17,7 @@ close. A click on [ Copy ] copies too.
 argv[1], when set, is the `rex` command to use (the tests give a stand-in).
 """
 import base64
+import calendar
 import json
 import os
 import select
@@ -271,6 +272,30 @@ def link(url, text=None):
     return '\x1b]8;;%s\x1b\\%s%s%s\x1b]8;;\x1b\\' % (url, BLUE, text or url, RESET)
 
 
+def tailnet_clients(listed):
+    """The clients that reached the server over built-in Tailscale, connected now."""
+    return [c for c in (listed or {}).get('clients') or []
+            if (c.get('principal') or {}).get('transport') == 'tailscale'
+            and c.get('connection_state', 'connected') != 'lost']
+
+
+def client_line(client):
+    """One connected app: its name and platform, the device, since when."""
+    info, who = client.get('info') or {}, client.get('principal') or {}
+    name = info.get('label') or info.get('name') or 'An app'
+    if info.get('platform'):
+        name += ' (' + info['platform'] + ')'
+    device = who.get('node') or who.get('remote_addr') or ''
+    since = ''
+    try:
+        # The timestamp is in UTC (RFC 3339 with Z).
+        stamp = calendar.timegm(time.strptime(client.get('connected_at', '')[:19], '%Y-%m-%dT%H:%M:%S'))
+        since = time.strftime('%H:%M', time.localtime(stamp))
+    except ValueError:
+        pass
+    return '• ' + name + (' on ' + device if device else '') + (', since ' + since if since else '')
+
+
 class Popup:
     def __init__(self):
         self.status = None
@@ -280,6 +305,7 @@ class Popup:
         self.confirm_off = 0
         self.login_asked = False
         self.copy_text = ''
+        self.clients = []  # Apps connected over the tailnet.
         self.button = None  # (row, first column, last column), 1-based
         self.out = sys.stdout
 
@@ -287,6 +313,7 @@ class Popup:
         before = (self.status or {}).get('state')
         try:
             self.status = call('server.status').get('tailscale') or {'state': 'disabled'}
+            self.clients = tailnet_clients(call('client.list')) if self.status.get('state') == 'running' else []
             self.error = ''
         except Exception as error:  # Shown on screen; the next refresh tries again.
             self.error = str(error)
@@ -369,14 +396,13 @@ class Popup:
         elif state == 'running' and https.get('state') == 'available' and https.get('url'):
             url = https['url']
             qr_text = self.copy_text = url
-            who = ('anyone your tailnet\'s access rules allow' if s.get('allow_tailnet_members')
-                   else 'only ' + (account or 'the Tailscale account that signed in'))
+            if s.get('allow_tailnet_members'):
+                who, signed = 'anyone your tailnet\'s access rules allow may', 'to this tailnet'
+            else:
+                who, signed = 'only ' + (account or 'the account that signed in') + ' may', 'as that account'
             para('On the tailnet' + (' ' + s['tailnet_name'] if s.get('tailnet_name') else ''), GREEN)
-            para('Rex apps on your phone or other computers connect to this address. '
-                 'Who may connect: ' + who + '.')
-            para('The phone needs the Tailscale app, turned on and signed in '
-                 + ('to this tailnet' if s.get('allow_tailnet_members') else 'as ' + (account or 'that account'))
-                 + ', and no other VPN on.', DIM)
+            para('Rex apps connect to this address: ' + who + '. The phone needs the Tailscale app, '
+                 'on and signed in ' + signed + ', with no other VPN.')
         elif state == 'running':
             para('On the tailnet. Waiting for the HTTPS certificate…')
         else:
@@ -385,10 +411,23 @@ class Popup:
             lines.append('')
             para(self.error, RED)
         self.button = None
+        connected, compact = [], False
+        if state == 'running' and https.get('state') == 'available':
+            connected.append('Connected apps: ' + (str(len(self.clients)) if self.clients else 'none'))
+            connected += [client_line(c) for c in self.clients]
         if qr_text:
             lines.append('')
             qr, qr_width = qr_lines(qr_text)
             room = rows - len(lines) - 5 - (len(qr_text) // width)
+            # The QR code goes first. When the list of apps leaves it no
+            # room, the apps go on one line: the names, without a blank line.
+            if connected and len(qr) > room - len(connected) - 1 and len(qr) <= room - 1:
+                names = ', '.join(client_line(c)[2:].split(' since ')[0].rstrip(',') for c in self.clients)
+                connected = [textwrap.shorten(connected[0] + (' · ' + names if names else ''), width, placeholder='…')]
+                compact = True
+            else:
+                compact = False
+            room -= (1 if compact else len(connected) + 1) if connected else 0
             if len(qr) <= room and qr_width <= cols:
                 pad = ' ' * max(0, (cols - qr_width) // 2)
                 lines += [pad + line for line in qr]
@@ -406,6 +445,12 @@ class Popup:
         elif time.time() < self.note_until:
             lines.append('')
             para(self.note, GREEN)
+        if connected:
+            if not compact:
+                lines.append('')
+            para(connected[0], BOLD)
+            for line in connected[1:]:
+                para(line)
         keys = ['c: copy'] if qr_text else []
         if state == 'disabled':
             keys.insert(0, 'Enter: turn on')
