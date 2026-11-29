@@ -387,6 +387,9 @@ function M.apply(config, wezterm, module_dir)
       add(shell.agent)
       if shell.running~=false and (shell.state or 'running')=='running' then running=running+1 end
     end
+    -- Outside Rex the agent button hides: no session, so no agent command
+    -- (its panel) can run there.
+    if not attached then stack,running={},0 end
     -- The Tailscale button, left of the agents: its tile on a rounded
     -- button, then the number of connected apps (or "sign in").
     local agents_width=0
@@ -398,7 +401,6 @@ function M.apply(config, wezterm, module_dir)
       items[#items+1]={Foreground={Color='#586e75'}};items[#items+1]={Text=count}
       buttons.tailscale={agents_width,agents_width+(icons and 3 or 4)+#count-1}
     end
-    -- Outside Rex too: the agents of the tab show (no agent panel there).
     if #stack>0 then
       items[#items+1]={Text=icons and icons.cells(stack,icons.width(#stack),true) or ' agents '}
       if running>0 then items[#items+1]={Foreground={Color='#586e75'}};items[#items+1]={Text=' '..tostring(running)..' '} end
