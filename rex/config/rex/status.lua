@@ -173,11 +173,18 @@ function M.apply(config, wezterm, module_dir)
     local ok,status=pcall(ask,'server.status')
     local ts=ok and type(status)=='table' and status.tailscale
     if type(ts)=='table' and ts.state=='running' then
+      -- One per app and device: an app (Rexling) can hold several
+      -- connections, all from the same Tailscale device.
       local okc,listed=pcall(ask,'client.list')
-      local count=0
+      local count,apps=0,{}
       for _,client in ipairs(okc and type(listed)=='table' and listed.clients or {}) do
         local who=client.principal or {}
-        if who.transport=='tailscale' and client.connection_state~='lost' then count=count+1 end
+        if who.transport=='tailscale' and client.connection_state~='lost' then
+          local device=who.node or tostring(who.remote_addr or ''):gsub(':%d+$','')
+          local app=(client.info or {}).name or ''
+          local id=device..'|'..app
+          if not apps[id] then apps[id]=true;count=count+1 end
+        end
       end
       text=tostring(count)
     elseif type(ts)=='table' and (ts.state=='needs_login' or ts.state=='needs_machine_approval') then

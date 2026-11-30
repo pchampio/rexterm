@@ -273,10 +273,19 @@ def link(url, text=None):
 
 
 def tailnet_clients(listed):
-    """The clients that reached the server over built-in Tailscale, connected now."""
-    return [c for c in (listed or {}).get('clients') or []
-            if (c.get('principal') or {}).get('transport') == 'tailscale'
-            and c.get('connection_state', 'connected') != 'lost']
+    """The apps that reached the server over built-in Tailscale, connected now:
+    one per app and device (an app such as Rexling can hold several
+    connections), the one connected first."""
+    apps = {}
+    for c in (listed or {}).get('clients') or []:
+        who = c.get('principal') or {}
+        if who.get('transport') != 'tailscale' or c.get('connection_state', 'connected') == 'lost':
+            continue
+        device = who.get('node') or str(who.get('remote_addr') or '').rsplit(':', 1)[0]
+        key = (device, (c.get('info') or {}).get('name') or '')
+        if key not in apps or c.get('connected_at', '') < apps[key].get('connected_at', ''):
+            apps[key] = c
+    return sorted(apps.values(), key=lambda c: c.get('connected_at', ''))
 
 
 def client_line(client):
