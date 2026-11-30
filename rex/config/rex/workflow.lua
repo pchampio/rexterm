@@ -760,11 +760,22 @@ function M.apply(config, wezterm, module_dir)
   bind('B','LEADER',last_output);bind('P','LEADER',capture);bind('Y','LEADER',select_command);bind('g','LEADER',path_select);bind('_','LEADER',break_pane)
   bind(']','LEADER',callback(paste))
   -- prefix .: copy the directory of the pane (the shell reports it with
-  -- OSC 7, also through SSH; else the directory of its process).
+  -- OSC 7, also through SSH; else the directory of its process) to the
+  -- system clipboard and to the buffer that prefix ] pastes (the Rex
+  -- session buffer; without Rex, the local one).
   bind('.','LEADER',callback(function(w,p)
     local ok,path=pcall(cwd,p)
     if not ok or not path or path=='' then status.message(wezterm,w,'No directory known for this pane');return end
     perform(w,p,act.CopyTextTo{text=path,destination='ClipboardAndPrimarySelection'})
+    local c=context(p)
+    if c then
+      local buffers=wezterm.GLOBAL.rex_buffers or {}
+      buffers[c.buffer_key]=path;wezterm.GLOBAL.rex_buffers=buffers
+      local saved=pcall(buffer_set,p,path)
+      if not saved then status.message(wezterm,w,'Copied '..path..' (not to the session buffer)');return end
+    else
+      wezterm.GLOBAL.rex_local_buffer=path;wezterm.GLOBAL.rex_hint_buffer_active=false
+    end
     status.message(wezterm,w,'Copied '..path)
   end))
   -- prefix x: in an agent shell popup, stop the command (no question; a

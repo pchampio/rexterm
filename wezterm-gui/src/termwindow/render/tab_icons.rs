@@ -44,14 +44,16 @@ const CANVAS: (f32, f32) = (25., 20.);
 const STEP: f32 = 5.;
 /// The most cells that a stack takes.
 const MAX_CELLS: usize = 8;
-/// Where the subscript goes on the front tile, in units: the right end and
-/// the bottom of the digits (inside the rounded corner of the card), and
-/// their height. The card is x 2..23, y 1.5..17.5 (scripts/build-program-icons).
-const SUBSCRIPT: (f32, f32, f32) = (21.3, 16., 5.);
+/// Where the subscript goes, in units of the front tile: the left end of
+/// the digits (they overlap the lower right corner of the card and go on
+/// past it, into one more cell), the bottom of the digits (near the bottom
+/// of the tile, below the card) and their height. The card is x 2..23,
+/// y 1.5..17.5 (scripts/build-program-icons).
+const SUBSCRIPT: (f32, f32, f32) = (19.5, 19.5, 10.);
 /// A point of the card that no glyph covers: the colour of the outline.
 const CARD_POINT: (f32, f32) = (3.2, 9.5);
 /// The width of the outline, in units (one pixel at least).
-const OUTLINE: f32 = 0.6;
+const OUTLINE: f32 = 1.;
 /// The most digits in a subscript.
 const MAX_SUBSCRIPT: usize = 3;
 
@@ -336,9 +338,10 @@ fn tile(dir: &Path, file: &str) -> Option<Arc<RgbaImage>> {
         .clone()
 }
 
-/// Write `digits` on the front tile of `canvas` (the stack of `tiles` tiles),
-/// at its lower right, as a subscript.
-fn draw_subscript(dir: &Path, canvas: &mut RgbaImage, tiles: usize, digits: &str) {
+/// `canvas` (the stack of `tiles` tiles) with `digits` at the lower right of
+/// its front tile, as a subscript: they start on the card and go on to the
+/// right of it, so the canvas grows wider. The tiles do not change.
+fn draw_subscript(dir: &Path, canvas: RgbaImage, tiles: usize, digits: &str) -> RgbaImage {
     let behind = tiles.saturating_sub(1) as f32;
     let unit = canvas.height() as f32 / CANVAS.1;
     let unit = unit.min(canvas.width() as f32 / (CANVAS.0 + STEP * behind));
@@ -346,7 +349,7 @@ fn draw_subscript(dir: &Path, canvas: &mut RgbaImage, tiles: usize, digits: &str
     let mut sprites = vec![];
     for digit in digits.chars() {
         let Some(sprite) = tile(dir, &format!("digit-{digit}")) else {
-            return;
+            return canvas;
         };
         let width = ((sprite.width() as f32 * height as f32 / sprite.height().max(1) as f32).round() as u32).max(1);
         sprites.push(imageops::resize(sprite.as_ref(), width, height, imageops::FilterType::Lanczos3));
@@ -381,14 +384,21 @@ fn draw_subscript(dir: &Path, canvas: &mut RgbaImage, tiles: usize, digits: &str
         }
         pixel.0 = [card[0], card[1], card[2], alpha];
     }
-    let left = (SUBSCRIPT.0 * unit).round() as i64 - total as i64 - pad as i64;
-    let top = (SUBSCRIPT.1 * unit).round() as i64 - height as i64 - pad as i64;
-    imageops::overlay(canvas, &outline, left, top);
-    imageops::overlay(canvas, &text, left, top);
+    let left = (SUBSCRIPT.0 * unit).round() as i64 - pad as i64;
+    let top = ((SUBSCRIPT.1 * unit).round() as i64 - height as i64 - pad as i64)
+        .min(canvas.height() as i64 - text.height() as i64)
+        .max(0);
+    let width = canvas.width().max((left + text.width() as i64).max(0) as u32);
+    let mut wide = RgbaImage::new(width, canvas.height());
+    imageops::overlay(&mut wide, &canvas, 0, 0);
+    imageops::overlay(&mut wide, &outline, left, top);
+    imageops::overlay(&mut wide, &text, left, top);
+    wide
 }
 
 /// The finished stack for `names`, in a box of `width` x `height` pixels,
-/// with `sub` (digits, or "") as a subscript on the front tile.
+/// with `sub` (digits, or "") as a subscript at the lower right of the front
+/// tile (wider than the box: the digits go on past the tile).
 pub(crate) fn icon(dir: &Path, names: &[&str], sub: &str, width: u32, height: u32) -> Option<Arc<ImageData>> {
     let key = (format!("{}/{}/{sub}", dir.display(), names.join(",")), width, height);
     if let Some(found) = ICONS.lock().unwrap().get_or_insert_with(HashMap::new).get(&key) {
@@ -407,7 +417,7 @@ pub(crate) fn icon(dir: &Path, names: &[&str], sub: &str, width: u32, height: u3
     let image = (!tiles.is_empty()).then(|| {
         let mut canvas = compose(&tiles, width, height);
         if !sub.is_empty() {
-            draw_subscript(dir, &mut canvas, tiles.len(), sub);
+            canvas = draw_subscript(dir, canvas, tiles.len(), sub);
         }
         let (w, h) = (canvas.width(), canvas.height());
         Arc::new(ImageData::with_data(ImageDataType::new_single_frame(w, h, canvas.into_raw())))
@@ -532,10 +542,13 @@ impl crate::TermWindow {
             }
             // As high as the row, inside the cells (half a cell is left free
             // at each side). On a button, a little smaller.
+            // With a subscript, the last cell is for the digits: the tiles
+            // keep the size and place that they have without it.
+            let tile_cells = if sub.is_empty() { cells } else { cells.saturating_sub(1).max(1) };
             let width = if button {
-                ((cells as f32 - 1.) * cell_width).max(cell_width).floor() as u32
+                ((tile_cells as f32 - 1.) * cell_width).max(cell_width).floor() as u32
             } else {
-                (cells as f32 * cell_width - 2.).max(cell_width).floor() as u32
+                (tile_cells as f32 * cell_width - 2.).max(cell_width).floor() as u32
             };
             let height = if button { (cell_height * 0.8).floor() } else { cell_height.floor() } as u32;
             let Some(image) = icon(dir, &names, sub, width, height) else {
@@ -550,8 +563,15 @@ impl crate::TermWindow {
             let (w, h) = (sprite.coords.size.width as f32, sprite.coords.size.height as f32);
             let scale = (cell_height / h).min(1.);
             let (w, h) = (w * scale, h * scale);
-            // In the middle of its cells.
-            let x = left + cell.cell_index() as f32 * cell_width + ((cells as f32 * cell_width - w) / 2.).floor();
+            // In the middle of its cells (the tiles without the subscript).
+            let tiles_w = if sub.is_empty() {
+                w
+            } else {
+                icon(dir, &names, "", width, height)
+                    .and_then(|plain| plain.data().dimensions().ok())
+                    .map_or(w, |(plain_w, _)| plain_w as f32 * scale)
+            };
+            let x = left + cell.cell_index() as f32 * cell_width + ((tile_cells as f32 * cell_width - tiles_w) / 2.).floor();
             let y = top + ((cell_height - h) / 2.).floor();
             let mut quad = layers.allocate(2)?;
             quad.set_position(
@@ -621,21 +641,26 @@ mod tests {
         };
         let plain = decode(icon(&dir, &["tailscale"], "", 50, 40).unwrap());
         let twelve = decode(icon(&dir, &["tailscale"], "12", 50, 40).unwrap());
-        assert_eq!((plain.width(), plain.height()), (twelve.width(), twelve.height()));
-        // White digits in the lower right quarter of the card (inside its
-        // white rim); none there without the subscript.
-        let white = |image: &RgbaImage| {
-            let (w, h) = (image.width() as f32, image.height() as f32);
-            image
-                .enumerate_pixels()
-                .filter(|(x, y, p)| {
-                    let (x, y) = (*x as f32, *y as f32);
-                    x > w * 0.58 && x < w * 0.88 && y > h * 0.6 && y < h * 0.85 && p.0[0] > 200 && p.0[1] > 200 && p.0[3] > 200
-                })
-                .count()
-        };
-        assert!(white(&plain) < 3, "{}", white(&plain));
-        assert!(white(&twelve) > 10, "{}", white(&twelve));
+        // The tile keeps its size and place; the digits go on past it.
+        assert_eq!(plain.height(), twelve.height());
+        assert!(twelve.width() > plain.width(), "{} {}", twelve.width(), plain.width());
+        for (x, y, p) in plain.enumerate_pixels() {
+            if (x as f32) < plain.width() as f32 * 0.7 || (y as f32) < plain.height() as f32 * 0.3 {
+                assert_eq!(p, twelve.get_pixel(x, y), "the tile changed at {},{}", x, y);
+            }
+        }
+        // White digits (white where the tile is not), as high as a third of
+        // the tile at least, and past the tile.
+        let white: Vec<(u32, u32)> = twelve
+            .enumerate_pixels()
+            .filter(|(_, _, p)| p.0[0] > 200 && p.0[1] > 200 && p.0[2] > 200 && p.0[3] > 200)
+            .filter(|(x, y, _)| plain.get_pixel_checked(*x, *y).map_or(true, |p| p.0[0] < 200 || p.0[3] < 200))
+            .map(|(x, y, _)| (x, y))
+            .collect();
+        assert!(white.len() > 20, "{}", white.len());
+        let rows = white.iter().map(|p| p.1).max().unwrap() - white.iter().map(|p| p.1).min().unwrap();
+        assert!(rows as f32 >= plain.height() as f32 / 3., "{}", rows);
+        assert!(white.iter().any(|p| p.0 >= plain.width()), "past the tile");
         if let Ok(out) = std::env::var("STATUS_DUMP") {
             twelve.save(format!("{out}/tailscale-12.png")).unwrap();
         }
