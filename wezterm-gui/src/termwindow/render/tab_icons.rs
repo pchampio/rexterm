@@ -12,6 +12,11 @@
 //! All of them share one canvas of 25 x 20 units; a tile behind sits 5 units
 //! more to the right (see scripts/build-program-icons).
 //!
+//! A last part `sub=DIGITS` writes the digits small at the lower right of the
+//! front tile, as X_12 in LaTeX (the Tailscale button: the number of
+//! connected apps). The front tile is then `NAME-sub.png` when it exists (its
+//! glyph leaves room), and the digits are `digit-0.png` .. `digit-9.png`.
+//!
 //! `OSC 7778 ; status ; KIND ; CELLS ST` asks for an agent status indicator
 //! instead: three dots that move while the agent works, a "?" bubble that
 //! pulses while it waits for an answer, "!" for an approval or a sign-in, a
@@ -39,6 +44,11 @@ const CANVAS: (f32, f32) = (25., 20.);
 const STEP: f32 = 5.;
 /// The most cells that a stack takes.
 const MAX_CELLS: usize = 8;
+/// Where the subscript goes on the front tile, in units: the right end and
+/// the bottom of the digits, and their height (see scripts/build-program-icons).
+const SUBSCRIPT: (f32, f32, f32) = (21.2, 16.7, 8.5);
+/// The most digits in a subscript.
+const MAX_SUBSCRIPT: usize = 3;
 
 fn valid_name(name: &str) -> bool {
     !name.is_empty()
@@ -69,25 +79,48 @@ pub fn marker_from_osc(osc: &OperatingSystemCommand) -> Option<(String, usize)> 
     }
     let cells = text(3).and_then(|cells| cells.parse::<usize>().ok()).unwrap_or(2).clamp(1, MAX_CELLS);
     // `button`: the tiles sit on a rounded button (the agent button).
-    let button = if text(4) == Some("button") { ":button" } else { "" };
-    Some((format!("{MARKER}{}:{cells}{button}", names.join(",")), cells))
+    // `sub=DIGITS`: a subscript on the front tile.
+    let mut button = "";
+    let mut sub = String::new();
+    for index in 4..6 {
+        match text(index) {
+            Some("button") => button = ":button",
+            Some(part) => {
+                if let Some(digits) = part.strip_prefix("sub=").filter(|d| valid_subscript(d)) {
+                    sub = format!(":sub={digits}");
+                }
+            }
+            None => {}
+        }
+    }
+    Some((format!("{MARKER}{}:{cells}{button}{sub}", names.join(",")), cells))
 }
 
-fn parse_marker(uri: &str) -> Option<(Vec<&str>, usize, bool)> {
+fn valid_subscript(digits: &str) -> bool {
+    !digits.is_empty() && digits.len() <= MAX_SUBSCRIPT && digits.bytes().all(|c| c.is_ascii_digit())
+}
+
+/// The names, the cells, whether it is a button, and the subscript ("" for
+/// none) of an icon marker.
+fn parse_marker(uri: &str) -> Option<(Vec<&str>, usize, bool, &str)> {
     let rest = uri.strip_prefix(MARKER)?;
+    let (rest, sub) = match rest.rsplit_once(":sub=") {
+        Some((rest, sub)) if valid_subscript(sub) => (rest, sub),
+        _ => (rest, ""),
+    };
     let (rest, button) = match rest.strip_suffix(":button") {
         Some(rest) => (rest, true),
         None => (rest, false),
     };
     let (names, cells) = rest.rsplit_once(':')?;
-    Some((names.split(',').collect(), cells.parse().ok()?, button))
+    Some((names.split(',').collect(), cells.parse().ok()?, button, sub))
 }
 
 /// The program tiles that a tab bar title line asks for (front first).
 pub(crate) fn icon_names(line: &wezterm_term::Line) -> Option<Vec<String>> {
     line.visible_cells().find_map(|cell| {
         let link = cell.attrs().hyperlink()?;
-        let (names, _, button) = parse_marker(link.uri())?;
+        let (names, _, button, _) = parse_marker(link.uri())?;
         (!button).then(|| names.iter().map(|n| n.to_string()).collect())
     })
 }
@@ -298,15 +331,48 @@ fn tile(dir: &Path, file: &str) -> Option<Arc<RgbaImage>> {
         .clone()
 }
 
-/// The finished stack for `names`, in a box of `width` x `height` pixels.
-pub(crate) fn icon(dir: &Path, names: &[&str], width: u32, height: u32) -> Option<Arc<ImageData>> {
-    let key = (format!("{}/{}", dir.display(), names.join(",")), width, height);
+/// Write `digits` on the front tile of `canvas` (the stack of `tiles` tiles),
+/// at its lower right, as a subscript.
+fn draw_subscript(dir: &Path, canvas: &mut RgbaImage, tiles: usize, digits: &str) {
+    let behind = tiles.saturating_sub(1) as f32;
+    let unit = canvas.height() as f32 / CANVAS.1;
+    let unit = unit.min(canvas.width() as f32 / (CANVAS.0 + STEP * behind));
+    let height = (SUBSCRIPT.2 * unit).round().max(1.) as u32;
+    let mut sprites = vec![];
+    for digit in digits.chars() {
+        let Some(sprite) = tile(dir, &format!("digit-{digit}")) else {
+            return;
+        };
+        let width = ((sprite.width() as f32 * height as f32 / sprite.height().max(1) as f32).round() as u32).max(1);
+        sprites.push(imageops::resize(sprite.as_ref(), width, height, imageops::FilterType::Lanczos3));
+    }
+    let total: u32 = sprites.iter().map(|s| s.width()).sum();
+    let mut x = (SUBSCRIPT.0 * unit).round() as i64 - total as i64;
+    let y = (SUBSCRIPT.1 * unit).round() as i64 - height as i64;
+    for sprite in &sprites {
+        imageops::overlay(canvas, sprite, x, y);
+        x += sprite.width() as i64;
+    }
+}
+
+/// The finished stack for `names`, in a box of `width` x `height` pixels,
+/// with `sub` (digits, or "") as a subscript on the front tile.
+pub(crate) fn icon(dir: &Path, names: &[&str], sub: &str, width: u32, height: u32) -> Option<Arc<ImageData>> {
+    let key = (format!("{}/{}/{sub}", dir.display(), names.join(",")), width, height);
     if let Some(found) = ICONS.lock().unwrap().get_or_insert_with(HashMap::new).get(&key) {
         return found.clone();
     }
     let mut tiles = vec![];
     for (depth, name) in names.iter().enumerate() {
-        let file = if depth == 0 { name.to_string() } else { format!("{name}-back{depth}") };
+        // With a subscript, the front tile whose glyph leaves it room.
+        let roomy = format!("{name}-sub");
+        let file = if depth > 0 {
+            format!("{name}-back{depth}")
+        } else if !sub.is_empty() && tile(dir, &roomy).is_some() {
+            roomy
+        } else {
+            name.to_string()
+        };
         // A file that is missing: the front tile alone is still useful.
         match tile(dir, &file) {
             Some(found) => tiles.push(found),
@@ -315,7 +381,10 @@ pub(crate) fn icon(dir: &Path, names: &[&str], width: u32, height: u32) -> Optio
         }
     }
     let image = (!tiles.is_empty()).then(|| {
-        let canvas = compose(&tiles, width, height);
+        let mut canvas = compose(&tiles, width, height);
+        if !sub.is_empty() {
+            draw_subscript(dir, &mut canvas, tiles.len(), sub);
+        }
         let (w, h) = (canvas.width(), canvas.height());
         Arc::new(ImageData::with_data(ImageDataType::new_single_frame(w, h, canvas.into_raw())))
     });
@@ -373,7 +442,7 @@ impl crate::TermWindow {
         let Some(dir) = self.config.tab_bar_icon_dir.as_ref() else {
             return Ok(0.);
         };
-        let Some(image) = icon(dir, names, max_width.max(1.) as u32, height.max(1.) as u32) else {
+        let Some(image) = icon(dir, names, "", max_width.max(1.) as u32, height.max(1.) as u32) else {
             return Ok(0.);
         };
         let gl_state = self.render_state.as_ref().unwrap();
@@ -416,7 +485,7 @@ impl crate::TermWindow {
                 self.paint_status(layers, kind, x, top, cells as f32 * cell_width, cell_height)?;
                 continue;
             }
-            let Some((names, cells, button)) = parse_marker(link.uri()) else {
+            let Some((names, cells, button, sub)) = parse_marker(link.uri()) else {
                 continue;
             };
             if button {
@@ -445,7 +514,7 @@ impl crate::TermWindow {
                 (cells as f32 * cell_width - 2.).max(cell_width).floor() as u32
             };
             let height = if button { (cell_height * 0.8).floor() } else { cell_height.floor() } as u32;
-            let Some(image) = icon(dir, &names, width, height) else {
+            let Some(image) = icon(dir, &names, sub, width, height) else {
                 continue;
             };
             let gl_state = self.render_state.as_ref().unwrap();
@@ -503,10 +572,49 @@ mod tests {
         assert_eq!(marker_from_osc(&osc("7778;icon;../etc/passwd;1")), None);
         assert_eq!(marker_from_osc(&osc("7778;icon;nvim,../x;1")), None);
         assert_eq!(marker_from_osc(&osc("7777;icon;shell;1")), None);
-        assert_eq!(parse_marker("wezterm-icon:nvim,shell:3"), Some((vec!["nvim", "shell"], 3, false)));
+        assert_eq!(parse_marker("wezterm-icon:nvim,shell:3"), Some((vec!["nvim", "shell"], 3, false, "")));
         assert_eq!(marker_from_osc(&osc("7778;icon;claude,codex;4;button")), Some(("wezterm-icon:claude,codex:4:button".into(), 4)));
-        assert_eq!(parse_marker("wezterm-icon:claude,codex:4:button"), Some((vec!["claude", "codex"], 4, true)));
+        assert_eq!(parse_marker("wezterm-icon:claude,codex:4:button"), Some((vec!["claude", "codex"], 4, true, "")));
         assert_eq!(parse_marker("https://example.com"), None);
+        // A subscript: digits only, three at most.
+        assert_eq!(
+            marker_from_osc(&osc("7778;icon;tailscale;3;button;sub=12")),
+            Some(("wezterm-icon:tailscale:3:button:sub=12".into(), 3))
+        );
+        assert_eq!(marker_from_osc(&osc("7778;icon;tailscale;3;sub=7")), Some(("wezterm-icon:tailscale:3:sub=7".into(), 3)));
+        assert_eq!(marker_from_osc(&osc("7778;icon;tailscale;3;button;sub=../x")), Some(("wezterm-icon:tailscale:3:button".into(), 3)));
+        assert_eq!(marker_from_osc(&osc("7778;icon;tailscale;3;button;sub=1234")), Some(("wezterm-icon:tailscale:3:button".into(), 3)));
+        assert_eq!(parse_marker("wezterm-icon:tailscale:3:button:sub=12"), Some((vec!["tailscale"], 3, true, "12")));
+        assert_eq!(parse_marker("wezterm-icon:tailscale:3:sub=0"), Some((vec!["tailscale"], 3, false, "0")));
+    }
+
+    #[test]
+    fn a_subscript_goes_at_the_lower_right_of_the_front_tile() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../rex/config/rex/program-icons");
+        let decode = |image: Arc<ImageData>| match &*image.data() {
+            ImageDataType::Rgba8 { data, width, height, .. } => RgbaImage::from_raw(*width, *height, data.clone()).unwrap(),
+            _ => panic!("not a single frame"),
+        };
+        let plain = decode(icon(&dir, &["tailscale"], "", 50, 40).unwrap());
+        let twelve = decode(icon(&dir, &["tailscale"], "12", 50, 40).unwrap());
+        assert_eq!((plain.width(), plain.height()), (twelve.width(), twelve.height()));
+        // White digits in the lower right quarter of the card (inside its
+        // white rim); none there without the subscript.
+        let white = |image: &RgbaImage| {
+            let (w, h) = (image.width() as f32, image.height() as f32);
+            image
+                .enumerate_pixels()
+                .filter(|(x, y, p)| {
+                    let (x, y) = (*x as f32, *y as f32);
+                    x > w * 0.58 && x < w * 0.88 && y > h * 0.6 && y < h * 0.85 && p.0[0] > 200 && p.0[1] > 200 && p.0[3] > 200
+                })
+                .count()
+        };
+        assert!(white(&plain) < 3, "{}", white(&plain));
+        assert!(white(&twelve) > 20, "{}", white(&twelve));
+        if let Ok(out) = std::env::var("STATUS_DUMP") {
+            twelve.save(format!("{out}/tailscale-12.png")).unwrap();
+        }
     }
 
     #[test]

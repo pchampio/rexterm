@@ -113,9 +113,11 @@ function M.load(wezterm,dir)
   end
   -- The text that draws a stack in the tab bar: the focused pane's tile in
   -- front, up to two others behind it. It takes `cells` cells. With
-  -- `button`, the tiles sit on a rounded button.
-  function resolver.cells(slugs,cells,button)
-    return '\27]7778;icon;'..table.concat(slugs,',',1,math.min(#slugs,3))..';'..tostring(cells)..(button and ';button' or '')..'\7'
+  -- `button`, the tiles sit on a rounded button. `sub` (digits) is written
+  -- small at the lower right of the front tile, as X_12 in LaTeX.
+  function resolver.cells(slugs,cells,button,sub)
+    return '\27]7778;icon;'..table.concat(slugs,',',1,math.min(#slugs,3))..';'..tostring(cells)..(button and ';button' or '')
+      ..(sub and ';sub='..tostring(sub) or '')..'\7'
   end
   function resolver.width(count) return count>=3 and 4 or 3 end
   return resolver

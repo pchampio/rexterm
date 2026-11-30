@@ -391,15 +391,17 @@ function M.apply(config, wezterm, module_dir)
     -- (its panel) can run there.
     if not attached then stack,running={},0 end
     -- The Tailscale button, left of the agents: its tile on a rounded
-    -- button, then the number of connected apps (or "sign in").
+    -- button, the number of connected apps written in the tile as a
+    -- subscript (X_12 in LaTeX); "sign in" after it while it waits.
     local agents_width=0
     if #stack>0 then agents_width=(icons and icons.width(#stack) or 8)+(running>0 and #(' '..tostring(running)..' ') or 0) end
     local buttons={}
     if tailscale~='' then
-      local count=' '..tailscale..' '
-      items[#items+1]={Text=icons and icons.cells({'tailscale'},3,true) or ' ts '}
-      items[#items+1]={Foreground={Color='#586e75'}};items[#items+1]={Text=count}
-      buttons.tailscale={agents_width,agents_width+(icons and 3 or 4)+#count-1}
+      local count=tailscale:match('^%d+$') and tostring(math.min(tonumber(tailscale),999))
+      local after=(count and icons) and '' or ' '..tailscale..' '
+      items[#items+1]={Text=icons and icons.cells({'tailscale'},3,true,count) or ' ts '}
+      if after~='' then items[#items+1]={Foreground={Color='#586e75'}};items[#items+1]={Text=after} end
+      buttons.tailscale={agents_width,agents_width+(icons and 3 or 4)+#after-1}
     end
     if #stack>0 then
       items[#items+1]={Text=icons and icons.cells(stack,icons.width(#stack),true) or ' agents '}
