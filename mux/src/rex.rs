@@ -77,6 +77,15 @@ struct State {
     /// a switch back shows them at once instead of opening each terminal again.
     parked_panes: HashMap<String, HashMap<String, Arc<RexPane>>>,
     parked_order: Vec<String>,
+    /// The tab order (server windows) after a tab move that the GUI showed at
+    /// once, and when: views from before the move do not undo it meanwhile.
+    pending_order: Option<(Vec<String>, std::time::Instant)>,
+    /// The server window of the tab that you chose in this GUI, and when,
+    /// until a view has it: a view made before the server got the choice
+    /// does not take you back to the old tab (for 2 seconds at most).
+    local_focus: Option<(String, std::time::Instant)>,
+    /// You changed tabs while a view was applied: its focus was not sent.
+    focus_during_apply: bool,
 }
 /// The port forwards of this GUI (endpoint|host:port), for the life of the
 /// process: a second click on the same URL reuses its forward.
@@ -667,7 +676,21 @@ impl RexDomain {
             mux.remove_tab(t);
         }
         // Reconcile server order without replacing panes, tabs, or their scrollback.
-        if let Some(mut win) = mux.get_window_mut(window) {
+        // After a tab move shown at once, a view from before the move keeps
+        // the moved order (for 3 seconds at most).
+        let server_order: Vec<String> = view["windows"].as_array().into_iter().flatten()
+            .filter_map(|w| w["window_id"].as_str().map(str::to_owned)).collect();
+        let keep_local = {
+            let mut state = self.state.lock();
+            match &state.pending_order {
+                Some((order, at)) if *order != server_order && at.elapsed() < std::time::Duration::from_secs(3)
+                    && order.len() == server_order.len() && server_order.iter().all(|w| order.contains(w)) => true,
+                _ => { state.pending_order = None; false }
+            }
+        };
+        if keep_local {
+            log::debug!("Rex view from before a tab move: keep the moved order");
+        } else if let Some(mut win) = mux.get_window_mut(window) {
             for (index, remote) in view["windows"].as_array().into_iter().flatten().enumerate() {
                 let id = remote["window_id"]
                     .as_str()
@@ -697,7 +720,46 @@ impl RexDomain {
                 }
             }
         }
-        if let Some(active) = fallback_tab.or_else(|| previous_active.filter(|id|mux.get_tab(*id).is_some())).or_else(|| view["active_window_id"]
+        // A tab that you chose while this view was applied: it stays, and the
+        // server gets it now (its focus was not sent then).
+        // (Not when this view adds or removes tabs, as a first attach or a
+        // session switch does: the GUI changes tabs itself then.)
+        let changed_during_apply = std::mem::take(&mut self.state.lock().focus_during_apply);
+        let same_tabs = {
+            let now: HashSet<&str> = view["windows"].as_array().into_iter().flatten().filter_map(|w| w["window_id"].as_str()).collect();
+            now.len() == order_before.len() && order_before.iter().all(|w| now.contains(w.as_str()))
+        };
+        if changed_during_apply && same_tabs && !initial_attach && closed_fallback.is_none() && !self.config.independent {
+            let current = mux.get_window(window).and_then(|w| w.get_active_tab().cloned());
+            let state_window = current.as_ref().and_then(|t| {
+                let state = self.state.lock();
+                state.tabs.iter().find(|(_, id)| **id == t.tab_id()).map(|(w, _)| w.clone())
+            });
+            if let (Some(tab), Some(window_id)) = (current, state_window) {
+                if active_before.as_deref() != Some(window_id.as_str()) {
+                    let block = tab.get_active_pane().and_then(|p| p.downcast_ref::<RexPane>().map(|r| r.block.clone()));
+                    if let Some(block) = block {
+                        log::debug!("Rex tab chosen during a view: {window_id}");
+                        self.state.lock().local_focus = Some((window_id, std::time::Instant::now()));
+                        if let Ok(reply) = client.enqueue("session.focus_block", json!({"session_id":session,"block_id":block})) {
+                            promise::spawn::spawn(async move { if let Err(e) = reply.await { log::debug!("Rex focus: {e:#}"); } }).detach();
+                        }
+                    }
+                }
+            }
+        }
+        // The tab that you chose last, until the server has it.
+        let local_tab = {
+            let mut state = self.state.lock();
+            match state.local_focus.clone() {
+                Some((chosen, at)) if at.elapsed() < std::time::Duration::from_secs(2) && view["active_window_id"].as_str() != Some(chosen.as_str()) => {
+                    log::debug!("Rex view from before your tab choice: keep {chosen}");
+                    state.tabs.get(&chosen).copied()
+                }
+                _ => { state.local_focus = None; None }
+            }
+        };
+        if let Some(active) = fallback_tab.or_else(|| previous_active.filter(|id|mux.get_tab(*id).is_some())).or(local_tab).or_else(|| view["active_window_id"]
             .as_str()
             .and_then(|id| self.state.lock().tabs.get(id).copied()))
         {
@@ -728,6 +790,57 @@ impl RexDomain {
     /// pane exited while no client watched (or that an older client left)
     /// is destroyed here. Its own connection: calls on other sessions need
     /// session.attach_all, which would widen the domain connection's events.
+    /// The GUI moved tab `tab` (MoveTabRelative, prefix < >): it shows the
+    /// new order already; the server gets it now.
+    pub fn tab_moved(&self, tab: TabId) {
+        let mux = Mux::get();
+        let (client, session, order) = {
+            let state = self.state.lock();
+            let Some(client) = state.client.clone() else { log::debug!("Rex tab move: not attached"); return };
+            let Some(win) = state.window.and_then(|w| mux.get_window(w)) else { log::debug!("Rex tab move: no window"); return };
+            let by_tab: HashMap<TabId, &String> = state.tabs.iter().map(|(w, t)| (*t, w)).collect();
+            let order = win.iter_tabs().filter_map(|t| by_tab.get(&t.tab_id()).map(|w| (*w).clone())).collect::<Vec<_>>();
+            (client, state.session.clone(), order)
+        };
+        let Some(window_id) = self.state.lock().tabs.iter().find(|(_, t)| **t == tab).map(|(w, _)| w.clone()) else {
+            log::debug!("Rex tab move: tab {tab} has no server window"); return
+        };
+        log::debug!("Rex tab move: {window_id} in {order:?}");
+        let before = order.iter().position(|w| *w == window_id).and_then(|i| order.get(i + 1)).cloned();
+        {
+            let mut state = self.state.lock();
+            state.tab_order = order.clone();
+            state.pending_order = Some((order, std::time::Instant::now()));
+        }
+        let reply = match client.enqueue("session.move_window",
+            json!({"session_id":session,"window_id":window_id,"before_window_id":before})) {
+            Ok(reply) => reply,
+            Err(error) => { log::error!("Rex tab move: {error:#}"); self.state.lock().pending_order = None; return; }
+        };
+        let domain = self.id;
+        promise::spawn::spawn(async move {
+            if let Err(error) = reply.await {
+                log::error!("Rex tab move: {error:#}");
+                // The server keeps its order: show it again with the next view.
+                if let Some(domain) = Mux::get().get_domain(domain) {
+                    if let Some(rex) = domain.downcast_ref::<RexDomain>() { rex.state.lock().pending_order = None; }
+                }
+            }
+        }).detach();
+    }
+    /// The sessions of the server over the attached connection (one round
+    /// trip). The empty ones end later, in the background (live_sessions).
+    async fn session_list(&self) -> Result<Vec<Value>> {
+        let (client, _) = self.connection()?;
+        let listed = client.call("session.list", json!({})).await?;
+        let domain = self.id;
+        promise::spawn::spawn(async move {
+            let Some(domain) = Mux::get().get_domain(domain) else { return };
+            let Some(rex) = domain.downcast_ref::<RexDomain>() else { return };
+            if let Err(error) = rex.live_sessions().await { log::debug!("Rex empty session cleanup: {error:#}"); }
+        }).detach();
+        Ok(listed["sessions"].as_array().cloned().unwrap_or_default())
+    }
     async fn live_sessions(&self) -> Result<Vec<Value>> {
         let (client, _events) = Client::connect(self.config.endpoint.clone()).await?;
         let listed = client.call("session.attach_all", json!({"event_scope":"session"})).await?;
@@ -751,7 +864,10 @@ impl RexDomain {
         }
         Ok(live)
     }
-    async fn switch_session(&self, target: &str) -> Result<()> {
+    /// Show session `target` (an ID or a name; a new session if no session
+    /// has that name). `label`: the name of the session `target` (the chooser
+    /// gives it), for a session that ended since the list was made.
+    async fn switch_session(&self, target: &str, label: Option<&str>) -> Result<()> {
         let (client, previous) = self.connection()?;
         // The chooser already supplies a server ID. Do not repeat its list
         // request (and a whole SSH round trip) before attaching that session.
@@ -766,7 +882,7 @@ impl RexDomain {
                 .find(|s| s["session_id"] == target || s["label"] == target)
                 .and_then(|s| s["session_id"].as_str()).map(str::to_owned)
         };
-        let session = match found {
+        let mut session = match found {
             Some(s) => s,
             None => client
                 .call(
@@ -797,14 +913,47 @@ impl RexDomain {
         let waking: Vec<Arc<RexPane>> = self.state.lock().parked_panes.get(&session)
             .map(|panes| panes.values().cloned().collect()).unwrap_or_default();
         if attach.is_ok() { for pane in &waking { pane.actor.park(false); } }
-        let response = match async { attach?.await }.await {
+        let mut response = match async { attach?.await }.await {
             Ok(response)=>response,
             Err(error)=>{
                 for pane in &old_panes {pane.input.lock().suspended=false;}
                 for pane in &waking { pane.actor.park(true); }
+                // An empty session ended after the chooser listed it: a new
+                // one with its name.
+                let gone = error.downcast_ref::<wezterm_rex::transport::RpcError>().is_some_and(|e| e.0["code"]=="not_found");
+                if let Some(label) = label.filter(|_| gone) {
+                    log::info!("Rex session {session} ended: a new session {label} replaces it");
+                    return Box::pin(self.switch_session(label, None)).await;
+                }
                 return Err(error);
             }
         };
+        // The chooser lists the sessions without looking into them: one that
+        // has no pane left ends, and a new one with its name starts, as tmux
+        // makes a session that does not exist.
+        if view_is_empty(&response["view"]) {
+            let result: Result<Value> = async {
+                let listed = client.call("session.list", json!({})).await?;
+                let label = listed["sessions"].as_array().into_iter().flatten()
+                    .find(|s| s["session_id"] == session.as_str())
+                    .and_then(|s| s["label"].as_str()).unwrap_or(target).to_owned();
+                log::info!("Rex session {session} has no pane left: a new session {label} replaces it");
+                client.call("session.destroy", json!({"session_id":session})).await?;
+                for pane in &waking { pane.actor.park(true); }
+                self.state.lock().parked_panes.remove(&session);
+                session = client.call("session.create", json!({"label":label,
+                    "initial_windows":[{"layout":self.shell(None,self.config.initial_cwd.clone(),None)}]}))
+                    .await?["session_id"].as_str().context("created session ID")?.to_owned();
+                client.call("session.attach", json!({"session_id":session})).await
+            }.await;
+            response = match result {
+                Ok(response) => response,
+                Err(error) => {
+                    for pane in &old_panes {pane.input.lock().suspended=false;}
+                    return Err(error);
+                }
+            };
+        }
         let (reopen, restored) = {
             let mut state = self.state.lock();
             // The open agent popups stay with their session: their panes go
@@ -836,6 +985,9 @@ impl RexDomain {
             if !open.is_empty() { state.agent_popups_parked.insert(previous.clone(), open); }
             state.session = session.clone();
             state.revision = None;
+            state.local_focus = None;
+            state.pending_order = None;
+            state.focus_during_apply = false;
             let restored = state.parked_panes.remove(&session).unwrap_or_default();
             for (block, pane) in &restored {
                 pane.dead.store(false, Ordering::Relaxed);
@@ -1878,14 +2030,14 @@ impl RexPane {
                 domain
                     .downcast_ref::<RexDomain>()
                     .context("Rex domain")?
-                    .switch_session(payload["session"].as_str().context("session")?),
+                    .switch_session(payload["session"].as_str().context("session")?, payload["label"].as_str()),
             )
             .await?;
             return Ok(Value::Null);
         }
         if method == "wezterm.sessions" {
             let domain = Mux::get().get_domain(self.domain).context("Rex domain")?;
-            let sessions = Box::pin(domain.downcast_ref::<RexDomain>().context("Rex domain")?.live_sessions()).await?;
+            let sessions = Box::pin(domain.downcast_ref::<RexDomain>().context("Rex domain")?.session_list()).await?;
             return Ok(json!({"sessions": sessions}));
         }
         if method == "wezterm.buffer_set" || method == "wezterm.buffer_get" {
@@ -2340,7 +2492,12 @@ impl Pane for RexPane {
         // A layout update can temporarily show a fallback tab while awaiting a
         // new block. Its paint is not a user focus action. Track focus once per
         // domain, and commit the server's authoritative focus after applying it.
-        if domain.config.independent || domain.applying.try_lock().is_none() { return; }
+        if domain.config.independent { return; }
+        if domain.applying.try_lock().is_none() {
+            // apply_view sends it after (a tab that you chose meanwhile).
+            domain.state.lock().focus_during_apply = true;
+            return;
+        }
         let block = {
             let mut state = domain.state.lock();
             let active = state.window.and_then(|w| Mux::get().get_active_tab_for_window(w))
@@ -2361,6 +2518,7 @@ impl Pane for RexPane {
             };
             log::debug!("Rex GUI focus {:?} -> {} block {}",state.focused_pane,self.id,block);
             state.focused_pane = Some(self.id);
+            state.local_focus = Some((self.window.lock().clone(), std::time::Instant::now()));
             block
         };
         let i = self.input.lock();

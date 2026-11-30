@@ -2480,6 +2480,14 @@ impl TermWindow {
         drop(window);
         self.update_title();
         self.update_scrollbar();
+        // A Rex tab: the server gets the new order (the move shows already).
+        if tab_idx != active_tab_idx {
+            if let Some(domain) = tab.get_active_pane().and_then(|pane| mux.get_domain(pane.domain_id())) {
+                if let Some(rex) = domain.downcast_ref::<mux::rex::RexDomain>() {
+                    rex.tab_moved(tab.tab_id());
+                }
+            }
+        }
 
         Ok(())
     }

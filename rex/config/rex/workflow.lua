@@ -294,21 +294,10 @@ function M.apply(config, wezterm, module_dir)
       end
     end)
   end
-  local function move_window(delta)
-    return callback(function(w,p)
-      local c=context(p)
-      if not c then perform(w,p,act.MoveTabRelative(delta));return end
-      local view=call(p,'session.view')
-      for i,win in ipairs(view.windows) do
-        if win.window_id==c.window_id then
-          local target=i+delta
-          if target<1 or target>#view.windows then return end
-          local before=view.windows[delta<0 and target or target+1]
-          call(p,'session.move_window',{window_id=c.window_id,before_window_id=before and before.window_id});return
-        end
-      end
-    end)
-  end
+  -- WezTerm's own tab move, in Rex too: it shows at once and in key order
+  -- (a Lua callback would run after an Alt-h/l typed just after it); the GUI
+  -- then gives the server the new order (RexDomain::tab_moved).
+  local function move_window(delta) return act.MoveTabRelative(delta) end
   local break_pane=callback(function(_,p)
     local c=context(p)
     -- Rex creates windows with new blocks. A temporary shell is the move anchor;
@@ -340,7 +329,12 @@ function M.apply(config, wezterm, module_dir)
       if s.session_id~=context(p).session_id and not (s.label or ''):find('ppt') and not (s.label or ''):find('scc') then choices[#choices+1]={id=s.session_id,label=s.label or s.session_id} end
     end
     selector.open(wezterm,w,p,{title='Switch session / type a new name',choices=choices,query=true,width=.3,height=.3},function(id)
-      if id and id~='' then call(p,'wezterm.switch_session',{session=id}) end
+      if not id or id=='' then return end
+      -- The name too: a session that ended since the list was made comes
+      -- back as a new session with that name.
+      local label
+      for _,choice in ipairs(choices) do if choice.id==id then label=choice.label end end
+      call(p,'wezterm.switch_session',{session=id,label=label})
     end)
   end)
   -- Port forwards of the session (Rex tunnel blocks), like ssh -L and -R:
