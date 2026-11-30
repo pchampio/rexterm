@@ -14,8 +14,8 @@
 //!
 //! A last part `sub=DIGITS` writes the digits small at the lower right of the
 //! front tile, as X_12 in LaTeX (the Tailscale button: the number of
-//! connected apps). The front tile is then `NAME-sub.png` when it exists (its
-//! glyph leaves room), and the digits are `digit-0.png` .. `digit-9.png`.
+//! connected apps). The digits are `digit-0.png` .. `digit-9.png`, with an
+//! outline in the colour of the card, so they stand out from the glyph.
 //!
 //! `OSC 7778 ; status ; KIND ; CELLS ST` asks for an agent status indicator
 //! instead: three dots that move while the agent works, a "?" bubble that
@@ -45,8 +45,13 @@ const STEP: f32 = 5.;
 /// The most cells that a stack takes.
 const MAX_CELLS: usize = 8;
 /// Where the subscript goes on the front tile, in units: the right end and
-/// the bottom of the digits, and their height (see scripts/build-program-icons).
-const SUBSCRIPT: (f32, f32, f32) = (21.2, 16.7, 8.5);
+/// the bottom of the digits (inside the rounded corner of the card), and
+/// their height. The card is x 2..23, y 1.5..17.5 (scripts/build-program-icons).
+const SUBSCRIPT: (f32, f32, f32) = (21.3, 16., 5.);
+/// A point of the card that no glyph covers: the colour of the outline.
+const CARD_POINT: (f32, f32) = (3.2, 9.5);
+/// The width of the outline, in units (one pixel at least).
+const OUTLINE: f32 = 0.6;
 /// The most digits in a subscript.
 const MAX_SUBSCRIPT: usize = 3;
 
@@ -347,12 +352,39 @@ fn draw_subscript(dir: &Path, canvas: &mut RgbaImage, tiles: usize, digits: &str
         sprites.push(imageops::resize(sprite.as_ref(), width, height, imageops::FilterType::Lanczos3));
     }
     let total: u32 = sprites.iter().map(|s| s.width()).sum();
-    let mut x = (SUBSCRIPT.0 * unit).round() as i64 - total as i64;
-    let y = (SUBSCRIPT.1 * unit).round() as i64 - height as i64;
+    // The digits on their own layer, with room for the outline.
+    let pad = (OUTLINE * unit).round().max(1.) as u32;
+    let mut text = RgbaImage::new(total + 2 * pad, height + 2 * pad);
+    let mut x = pad as i64;
     for sprite in &sprites {
-        imageops::overlay(canvas, sprite, x, y);
+        imageops::overlay(&mut text, sprite, x, pad as i64);
         x += sprite.width() as i64;
     }
+    // The outline: the digits grown by `pad` pixels, in the card's colour.
+    let card = canvas
+        .get_pixel_checked((CARD_POINT.0 * unit) as u32, (CARD_POINT.1 * unit) as u32)
+        .map_or([0, 0, 0], |p| [p.0[0], p.0[1], p.0[2]]);
+    let mut outline = RgbaImage::new(text.width(), text.height());
+    let reach = pad as i64;
+    for (x, y, pixel) in outline.enumerate_pixels_mut() {
+        let mut alpha = 0u8;
+        for dy in -reach..=reach {
+            for dx in -reach..=reach {
+                if dx * dx + dy * dy > reach * reach {
+                    continue;
+                }
+                let (sx, sy) = (x as i64 + dx, y as i64 + dy);
+                if sx >= 0 && sy >= 0 && (sx as u32) < text.width() && (sy as u32) < text.height() {
+                    alpha = alpha.max(text.get_pixel(sx as u32, sy as u32).0[3]);
+                }
+            }
+        }
+        pixel.0 = [card[0], card[1], card[2], alpha];
+    }
+    let left = (SUBSCRIPT.0 * unit).round() as i64 - total as i64 - pad as i64;
+    let top = (SUBSCRIPT.1 * unit).round() as i64 - height as i64 - pad as i64;
+    imageops::overlay(canvas, &outline, left, top);
+    imageops::overlay(canvas, &text, left, top);
 }
 
 /// The finished stack for `names`, in a box of `width` x `height` pixels,
@@ -364,15 +396,7 @@ pub(crate) fn icon(dir: &Path, names: &[&str], sub: &str, width: u32, height: u3
     }
     let mut tiles = vec![];
     for (depth, name) in names.iter().enumerate() {
-        // With a subscript, the front tile whose glyph leaves it room.
-        let roomy = format!("{name}-sub");
-        let file = if depth > 0 {
-            format!("{name}-back{depth}")
-        } else if !sub.is_empty() && tile(dir, &roomy).is_some() {
-            roomy
-        } else {
-            name.to_string()
-        };
+        let file = if depth == 0 { name.to_string() } else { format!("{name}-back{depth}") };
         // A file that is missing: the front tile alone is still useful.
         match tile(dir, &file) {
             Some(found) => tiles.push(found),
@@ -611,7 +635,7 @@ mod tests {
                 .count()
         };
         assert!(white(&plain) < 3, "{}", white(&plain));
-        assert!(white(&twelve) > 20, "{}", white(&twelve));
+        assert!(white(&twelve) > 10, "{}", white(&twelve));
         if let Ok(out) = std::env::var("STATUS_DUMP") {
             twelve.save(format!("{out}/tailscale-12.png")).unwrap();
         }
