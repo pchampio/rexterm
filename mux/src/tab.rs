@@ -1076,7 +1076,17 @@ impl Tab {
     pub(crate) fn sync_rex_layout(&self, panes: &[RemotePaneGeometry], zoomed: bool) -> anyhow::Result<()> {
         self.sync_remote_layout(panes, zoomed)?;
         let mut inner = self.inner.lock();
+        // sync_remote_layout chose the active pane by its place in the
+        // server's list; the tree that replaces that list orders the panes by
+        // their splits (in a 2x2 tab the top right and bottom left swap).
+        let chosen = inner.get_active_pane();
         inner.remote_layout = None;
+        if let Some(wanted) = panes.iter().find(|p| p.active && !p.floating) {
+            if let Some(index) = inner.iter_panes_ignoring_zoom().iter().position(|p| p.pane.pane_id() == wanted.pane.pane_id()) {
+                inner.active = index;
+                inner.advise_focus_change(chosen);
+            }
+        }
         let local_ids=inner.local_popups.keys().copied().collect::<std::collections::HashSet<_>>();
         inner.floating_panes.retain(|p| local_ids.contains(&p.pane_id()) || panes.iter().any(|g| g.floating && g.pane.pane_id()==p.pane_id()));
         if inner.floating_panes.is_empty() { inner.floating_pane_visible = false; }

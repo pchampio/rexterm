@@ -50,7 +50,7 @@ async fn snapshot_and_resume_against_rex() -> Result<()> {
             received+=bytes.len() as u64;
             for chunk in bytes.chunks(17) {
                 if let Some(t)=term.as_mut() { feed(t,&mut parser,chunk)?; }
-                else if let Some(wezterm_rex::snapshot::Loaded::Whole(mut t,tail))=buffer.push(chunk)? {feed(&mut t,&mut parser,&tail)?;term=Some(t);}
+                else if let Some((mut t,tail))=buffer.push(chunk)? {feed(&mut t,&mut parser,&tail)?;term=Some(t);}
             }
         }
         ws.close(None).await?;

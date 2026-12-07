@@ -84,6 +84,10 @@ struct State {
     /// until a view has it: a view made before the server got the choice
     /// does not take you back to the old tab (for 2 seconds at most).
     local_focus: Option<(String, std::time::Instant)>,
+    /// The same for the pane that you chose in a tab (its server window and
+    /// block): a view made before the server got it does not move you back
+    /// to the pane you came from (for 3 seconds at most).
+    local_pane_focus: Option<(String, String, std::time::Instant)>,
     /// You changed tabs while a view was applied: its focus was not sent.
     focus_during_apply: bool,
 }
@@ -550,6 +554,27 @@ impl RexDomain {
                     dpi: 96,
                 });
             let tab = existing.unwrap_or_else(|| Arc::new(Tab::new(&size)));
+            // The focused pane: the one that you chose here, while the
+            // server's focus in this view is from before it got the choice.
+            let focused_block = {
+                let server = win["focused_block_id"].as_str().map(str::to_owned);
+                let mut state = self.state.lock();
+                match state.local_pane_focus.clone() {
+                    Some((w, b, at)) if w == wid => {
+                        let present = win["layers"].as_array().into_iter().flatten()
+                            .flat_map(|l| l["blocks"].as_array().into_iter().flatten())
+                            .any(|x| x["block_id"] == b.as_str());
+                        if server.as_deref() == Some(b.as_str()) || !present || at.elapsed() > std::time::Duration::from_secs(3) {
+                            state.local_pane_focus = None;
+                            server
+                        } else {
+                            log::debug!("Rex view from before your pane choice: keep {b}");
+                            Some(b)
+                        }
+                    }
+                    _ => server,
+                }
+            };
             let mut geometry = vec![];
             for layer in win["layers"].as_array().context("layers")? {
                 if let Some(blocks) = layer["blocks"].as_array() {
@@ -601,7 +626,7 @@ impl RexDomain {
                         cols,
                         rows,
                         floating,
-                        active: win["focused_block_id"] == block,
+                        active: focused_block.as_deref() == Some(block.as_str()),
                     });
                 }
             }
@@ -736,10 +761,21 @@ impl RexDomain {
                 state.tabs.iter().find(|(_, id)| **id == t.tab_id()).map(|(w, _)| w.clone())
             });
             if let (Some(tab), Some(window_id)) = (current, state_window) {
-                if active_before.as_deref() != Some(window_id.as_str()) {
-                    let block = tab.get_active_pane().and_then(|p| p.downcast_ref::<RexPane>().map(|r| r.block.clone()));
+                // Also a pane that you chose in the same tab: the view put
+                // back its own, so a different one now is your choice.
+                let pane = tab.get_active_pane().and_then(|p| p.downcast_ref::<RexPane>()
+                    .map(|r| (r.block.clone(), r.detached.load(Ordering::Relaxed))));
+                let server = view["windows"].as_array().into_iter().flatten()
+                    .find(|w| w["window_id"] == window_id.as_str())
+                    .and_then(|w| w["focused_block_id"].as_str()).map(str::to_owned);
+                let pane_changed = pane.as_ref().is_some_and(|(block, detached)| !detached && server.as_deref() != Some(block.as_str()));
+                if active_before.as_deref() != Some(window_id.as_str()) || pane_changed {
+                    let block = pane.map(|(block, _)| block);
                     if let Some(block) = block {
-                        log::debug!("Rex tab chosen during a view: {window_id}");
+                        log::debug!("Rex tab or pane chosen during a view: {window_id} {block}");
+                        if pane_changed {
+                            self.state.lock().local_pane_focus = Some((window_id.clone(), block.clone(), std::time::Instant::now()));
+                        }
                         self.state.lock().local_focus = Some((window_id, std::time::Instant::now()));
                         if let Ok(reply) = client.enqueue("session.focus_block", json!({"session_id":session,"block_id":block})) {
                             promise::spawn::spawn(async move { if let Err(e) = reply.await { log::debug!("Rex focus: {e:#}"); } }).detach();
@@ -770,10 +806,24 @@ impl RexDomain {
                 }
             }
         }
-        self.state.lock().focused_pane = mux.get_window(window)
-            .and_then(|w| w.get_active_tab().cloned())
-            .and_then(|t| t.get_active_pane())
-            .map(|p| p.pane_id());
+        // The pane that the server has (or got from this GUI): a different
+        // pane that you chose while this view was applied is sent after.
+        {
+            let active_tab = mux.get_window(window).and_then(|w| w.get_active_tab().cloned());
+            let active = active_tab.as_ref().and_then(|t| t.get_active_pane());
+            let mut state = self.state.lock();
+            let window_id = active_tab.as_ref().and_then(|t| state.tabs.iter().find(|(_, id)| **id == t.tab_id()).map(|(w, _)| w.clone()));
+            let sent = window_id.and_then(|wid| match &state.local_pane_focus {
+                Some((w, b, _)) if *w == wid => Some(b.clone()),
+                _ => view["windows"].as_array().into_iter().flatten()
+                    .find(|w| w["window_id"] == wid.as_str())
+                    .and_then(|w| w["focused_block_id"].as_str()).map(str::to_owned),
+            });
+            let detached = active.as_ref().and_then(|p| p.downcast_ref::<RexPane>()).is_some_and(|r| r.detached.load(Ordering::Relaxed));
+            state.focused_pane = if detached { active.map(|p| p.pane_id()) } else {
+                sent.and_then(|b| state.panes.get(&b).map(|p| p.id)).or(active.map(|p| p.pane_id()))
+            };
+        }
         {
             let mut state = self.state.lock();
             let by_tab: HashMap<TabId, String> = state.tabs.iter().map(|(w, t)| (*t, w.clone())).collect();
@@ -986,6 +1036,7 @@ impl RexDomain {
             state.session = session.clone();
             state.revision = None;
             state.local_focus = None;
+            state.local_pane_focus = None;
             state.pending_order = None;
             state.focus_during_apply = false;
             let restored = state.parked_panes.remove(&session).unwrap_or_default();
@@ -2519,6 +2570,9 @@ impl Pane for RexPane {
             log::debug!("Rex GUI focus {:?} -> {} block {}",state.focused_pane,self.id,block);
             state.focused_pane = Some(self.id);
             state.local_focus = Some((self.window.lock().clone(), std::time::Instant::now()));
+            if !self.detached.load(Ordering::Relaxed) {
+                state.local_pane_focus = Some((self.window.lock().clone(), block.clone(), std::time::Instant::now()));
+            }
             block
         };
         let i = self.input.lock();
