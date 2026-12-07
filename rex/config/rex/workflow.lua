@@ -843,6 +843,10 @@ function M.apply(config, wezterm, module_dir)
   -- g waits for the next key: gg (the top), gv (the last selection of this
   -- pane again, also after copy mode was left), ge and gE.
   cb('g','NONE',act.CopyMode('GPrefix'))
+  -- { and } as in vim: to the empty row before or after the paragraph.
+  for key,forward in pairs{['{']=false,['}']=true} do
+    cb(key,'SHIFT',act.CopyMode{Paragraph={forward=forward}});cb(key,'NONE',act.CopyMode{Paragraph={forward=forward}})
+  end
   for _,m in ipairs{'w','b','e'} do
     cb(m,'NONE',act.CopyMode{VimWord={motion=m,big=false}})
     cb(m:upper(),'SHIFT',act.CopyMode{VimWord={motion=m,big=true}});cb(m:upper(),'NONE',act.CopyMode{VimWord={motion=m,big=true}})

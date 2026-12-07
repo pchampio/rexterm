@@ -1,5 +1,27 @@
 use anyhow::{Context, Result, ensure};
 use ghostty_vt::{Terminal, snapshot};
+/// A record that tm (the SSH bridge) puts right after READY when it sends
+/// the history later, apart from the stream: the bytes after it are live
+/// output. Its payload is JSON: {"id": the bridge channel}.
+pub const DEFERRED: u16 = 0xFFF0;
+
+/// A complete snapshot, and the stream bytes that came after it.
+pub enum Loaded {
+    Whole(Terminal, Vec<u8>),
+    /// The screen came, and the history comes apart, on the bridge channel
+    /// `channel`: `screen` (the bytes up to READY) and the history together
+    /// are the whole snapshot. `marker` bytes of the stream (the DEFERRED
+    /// record) are not from the server.
+    Deferred { screen: Vec<u8>, channel: u64, marker: usize, tail: Vec<u8> },
+}
+
+/// Decode a complete snapshot.
+pub fn decode(bytes: &[u8]) -> Result<Terminal> {
+    let mut decoder = snapshot::Decoder::from_slice(bytes);
+    decoder.set_retain_continuation(true)?;
+    decoder.decode().context("Rex snapshot decoding")
+}
+
 /// Framing is independent of WebSocket boundaries. No partial restore reaches a pane.
 #[derive(Default)]
 pub struct SnapshotBuffer {
@@ -7,6 +29,8 @@ pub struct SnapshotBuffer {
     scan: usize,
     /// The screen part of the snapshot, decoded when its READY record arrives.
     ready: Option<Terminal>,
+    /// Where the READY record ends.
+    ready_end: Option<usize>,
 }
 impl SnapshotBuffer {
     /// The snapshot's screen, once, as soon as it arrived (before the
@@ -14,7 +38,7 @@ impl SnapshotBuffer {
     pub fn take_ready(&mut self) -> Option<Terminal> {
         self.ready.take()
     }
-    pub fn push(&mut self, bytes: &[u8]) -> Result<Option<(Terminal, Vec<u8>)>> {
+    pub fn push(&mut self, bytes: &[u8]) -> Result<Option<Loaded>> {
         const LIMIT: usize = 256 * 1024 * 1024;
         ensure!(
             self.bytes.len().saturating_add(bytes.len()) <= LIMIT,
@@ -50,16 +74,26 @@ impl SnapshotBuffer {
                 decoder.set_retain_continuation(true)?;
                 decoder.ready().context("Rex snapshot screen decoding")?;
                 self.ready = decoder.into_terminal();
+                self.ready_end = Some(end);
+            }
+            if tag == DEFERRED {
+                let ready = self.ready_end.take().context("deferred history before the screen")?;
+                ensure!(ready == end - 10 - len, "deferred history marker not right after READY");
+                let info: serde_json::Value = serde_json::from_slice(&self.bytes[end - len..end])?;
+                let channel = info["id"].as_u64().context("deferred history channel")?;
+                let tail = self.bytes[end..].to_vec();
+                self.bytes.truncate(ready);
+                let screen = std::mem::take(&mut self.bytes);
+                self.scan = 0;
+                return Ok(Some(Loaded::Deferred { screen, channel, marker: end - ready, tail }));
             }
             if tag == 6 {
-                let mut decoder = snapshot::Decoder::from_slice(&self.bytes[..end]);
-                decoder.set_retain_continuation(true)?;
-                let term = decoder.decode()
-                    .context("Rex snapshot decoding")?;
+                let term = decode(&self.bytes[..end])?;
                 let tail = self.bytes[end..].to_vec();
                 self.bytes.clear();
                 self.scan = 0;
-                return Ok(Some((term, tail)));
+                self.ready_end = None;
+                return Ok(Some(Loaded::Whole(term, tail)));
             }
         }
         Ok(None)
@@ -98,7 +132,7 @@ mod tests {
         let mut buffer = SnapshotBuffer::default();
         let mut restored = None;
         for chunk in bytes.chunks(13) {
-            if let Some((t, tail)) = buffer.push(chunk).unwrap() {
+            if let Some(Loaded::Whole(t, tail)) = buffer.push(chunk).unwrap() {
                 assert!(tail.is_empty());
                 restored = Some(t);
             }
@@ -131,9 +165,49 @@ mod tests {
         let mut bytes = snapshot::encode(&t).unwrap().to_vec();
         let mut with_tail = bytes.clone();
         with_tail.extend_from_slice(b"LIVE");
-        let (_, tail) = SnapshotBuffer::default().push(&with_tail).unwrap().unwrap();
+        let Some(Loaded::Whole(_, tail)) = SnapshotBuffer::default().push(&with_tail).unwrap() else {
+            panic!("whole snapshot")
+        };
         assert_eq!(tail, b"LIVE");
         bytes[20] ^= 1;
         assert!(SnapshotBuffer::default().push(&bytes).is_err());
+    }
+    /// The split that tm makes: screen, READY, the DEFERRED marker, live
+    /// output; the history apart. Together they decode as the original.
+    #[test]
+    fn deferred_history_comes_apart_and_completes_the_snapshot() {
+        let mut source = Terminal::new(TerminalOptions { cols: 20, rows: 3, ..Default::default() }).unwrap();
+        for i in 0..50 {
+            source.vt_write(format!("line {i}\r\n").as_bytes());
+        }
+        let bytes = snapshot::encode(&source).unwrap().to_vec();
+        // Find the end of READY (tag 5).
+        let mut at = 10;
+        let ready = loop {
+            let tag = u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap());
+            let len = u32::from_le_bytes(bytes[at + 2..at + 6].try_into().unwrap()) as usize;
+            at += 10 + len;
+            if tag == 5 {
+                break at;
+            }
+        };
+        let payload = br#"{"id":7}"#;
+        let mut stream = bytes[..ready].to_vec();
+        stream.extend_from_slice(&DEFERRED.to_le_bytes());
+        stream.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        stream.extend_from_slice(&[0; 4]);
+        stream.extend_from_slice(payload);
+        stream.extend_from_slice(b"LIVE");
+        let mut buffer = SnapshotBuffer::default();
+        assert!(buffer.push(&stream[..ready - 3]).unwrap().is_none());
+        assert!(buffer.push(&stream[ready - 3..ready]).unwrap().is_none());
+        assert!(buffer.take_ready().is_some());
+        let loaded = buffer.push(&stream[ready..]).unwrap();
+        let Some(Loaded::Deferred { mut screen, channel, marker, tail }) = loaded else {
+            panic!("deferred")
+        };
+        assert_eq!((channel, marker, tail.as_slice()), (7, 10 + payload.len(), &b"LIVE"[..]));
+        screen.extend_from_slice(&bytes[ready..]);
+        assert_eq!(text(&decode(&screen).unwrap()), text(&source));
     }
 }

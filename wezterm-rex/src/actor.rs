@@ -1,6 +1,6 @@
 //! Rex transports terminal output; WezTerm owns live terminal interpretation.
 //! libghostty is used only by restore to decode the server snapshot on attach.
-use crate::{snapshot::SnapshotBuffer, transport::{self, Client}, wire};
+use crate::{snapshot::{Loaded, SnapshotBuffer}, transport::{self, Client}, wire};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::{ops::Range, sync::{Arc, Mutex}, time::Duration};
@@ -113,30 +113,25 @@ impl Actor {
                         publish(&term, &shared); notify(Event::Updated);
                         ready_tx.try_send(Ok(())).ok();
                     };
-                    let (mut ws, mut welcome, mut offset, mut parser, pending) = fresh(&endpoint, &client, &session, &block, &term, &*notify, &mut shown, true).await?;
+                    let (mut ws, mut welcome, mut offset, mut parser, pending) = fresh(&endpoint, &client, &session, &block, &term, &*notify, &mut shown).await?;
                     shown();
                     // The history of a long scrollback takes a while to
-                    // build: on its own thread, while the output goes on.
-                    let (history_tx,history_rx)=flume::bounded(1);
-                    let mut history_due=false;
-                    if let Some(snapshot)=pending {
-                        let (config,size)={let t=term.lock().unwrap();(t.get_config(),t.get_size())};
-                        let job=crate::restore::Moved((snapshot,config));
-                        history_due=std::thread::Builder::new().name("rex-history".into()).spawn(move || {
-                            let (snapshot,config)=job.into_inner();
-                            history_tx.send(crate::restore::Moved(crate::restore::history(snapshot,config,size))).ok();
-                        }).is_ok();
-                    }
+                    // build (and over SSH, to come): on its own thread, while
+                    // the output goes on. Until a history from the SSH
+                    // bridge came, `offset` lacks its bytes: no resume.
+                    let mut resumable=!matches!(pending,Some(Pending::Bridge{..}));
+                    let mut history=pending.map(|pending|build_history(pending,&term));
                     let mut hold_timer=tokio::time::interval(Duration::from_millis(50));
                     loop {
                         tokio::select! {
-                            built=history_rx.recv_async(), if history_due => {
-                                history_due=false;
-                                if let Ok(crate::restore::Moved(Ok(history)))=built {
+                            built=async {history.as_ref().unwrap().recv_async().await}, if history.is_some() => {
+                                history=None;
+                                if let Ok(crate::restore::Moved(Ok((built,missing))))=built {
+                                    offset+=missing;resumable=true;
                                     let size=*resize_target.lock().unwrap();
                                     {let mut t=term.lock().unwrap();
                                         // A history that does not fit is only lost scrollback.
-                                        crate::restore::prepend_history(history,&mut t).ok();
+                                        crate::restore::prepend_history(built,&mut t).ok();
                                         if let Some(size)=size {t.preview_resize(size);}}
                                     publish(&term,&shared);notify(Event::Updated);
                                 }
@@ -172,7 +167,10 @@ impl Actor {
                                                 }
                                             }
                                             attempt=attempt.saturating_add(1);
-                                            if let Ok(mut socket)=transport::socket(&endpoint,"/api/data",wire::PROTOCOL).await {
+                                            // Without the bytes of a history still to come
+                                            // from the bridge, the offset is not the server's.
+                                            if !resumable {}
+                                            else if let Ok(mut socket)=transport::socket(&endpoint,"/api/data",wire::PROTOCOL).await {
                                                 if let Ok(w)=wire::resume(&mut socket,&resume_token,resume_offset).await {
                                                     anyhow::ensure!(w.nonce==resume_nonce,"resume nonce changed");
                                                     return Ok::<_,anyhow::Error>((socket,w,None));
@@ -180,8 +178,8 @@ impl Actor {
                                             }
                                             if client.is_connected() {
                                                 let mut shown=||{publish(&term,&shared);notify(Event::Updated);};
-                                                if let Ok((socket,w,received,p,_))=fresh(&endpoint,&client,&session,&block,&term,&*notify,&mut shown,false).await {
-                                                    return Ok((socket,w,Some((received,p))));
+                                                if let Ok((socket,w,received,p,pending))=fresh(&endpoint,&client,&session,&block,&term,&*notify,&mut shown).await {
+                                                    return Ok((socket,w,Some((received,p,pending))));
                                                 }
                                             }
                                         }
@@ -191,9 +189,11 @@ impl Actor {
                                         result=reconnect=>result?,
                                     };
                                     ws=socket; welcome=w;
-                                    if let Some((received,p))=fresh {
+                                    if let Some((received,p,pending))=fresh {
                                         // A fresh snapshot has its own history: not the one being built.
-                                        offset=received;parser=p;history_due=false;
+                                        offset=received;parser=p;
+                                        resumable=!matches!(pending,Some(Pending::Bridge{..}));
+                                        history=pending.map(|pending|build_history(pending,&term));
                                         if let Some(size)=*resize_target.lock().unwrap() {term.lock().unwrap().preview_resize(size);}
                                     }
                                     publish(&term,&shared); notify(Event::Updated);
@@ -272,13 +272,48 @@ fn feed(term: &Mutex<Terminal>, parser: &mut wire::ApcParser, bytes: &[u8], noti
     if let Some(size)=target.as_ref().and_then(|target|**target) {t.preview_resize(size);}
     Ok(())
 }
-/// Open the block's data stream and load its snapshot into `terminal`. With
-/// `defer`, a snapshot whose screen showed early comes back unmerged: the
-/// caller builds its history on another thread while the live output goes
-/// on (typing shows at once), then prepends it.
+/// A snapshot whose screen shows, and whose history is still to build.
+enum Pending {
+    Snapshot(ghostty_vt::Terminal),
+    /// Over the SSH bridge, tm sends the history apart, after the live
+    /// output (snapshot::DEFERRED): `screen` and it make the snapshot.
+    Bridge { screen: Vec<u8>, history: flume::Receiver<Vec<u8>> },
+}
+type Built = crate::restore::Moved<Result<(crate::restore::History, u64)>>;
+/// Build the history on its own thread. It comes with the number of stream
+/// bytes that came apart (the bridge history), for `offset`.
+fn build_history(pending: Pending, term: &Mutex<Terminal>) -> flume::Receiver<Built> {
+    let (config,size)={let t=term.lock().unwrap();(t.get_config(),t.get_size())};
+    let (tx,rx)=flume::bounded(1);
+    let job=crate::restore::Moved((pending,config));
+    std::thread::Builder::new().name("rex-history".into()).spawn(move || {
+        let (pending,config)=job.into_inner();
+        let result=(|| {
+            let timing=std::env::var_os("WEZTERM_REX_TIMING").is_some();let start=std::time::Instant::now();
+            let (snapshot,missing)=match pending {
+                Pending::Snapshot(snapshot)=>(snapshot,0),
+                Pending::Bridge{mut screen,history}=>{
+                    let rest=history.recv().context("the Rex history did not come")?;
+                    if timing {eprintln!("rex-timing: deferred history came after {:?}, {} bytes",start.elapsed(),rest.len());}
+                    let missing=rest.len() as u64;screen.extend_from_slice(&rest);
+                    (crate::snapshot::decode(&screen)?,missing)
+                },
+            };
+            let history=crate::restore::history(snapshot,config,size)?;
+            if timing {eprintln!("rex-timing: history built after {:?}",start.elapsed());}
+            Ok((history,missing))
+        })();
+        tx.send(crate::restore::Moved(result)).ok();
+    }).ok();
+    rx
+}
+/// Open the block's data stream and load its snapshot into `terminal`. A
+/// snapshot whose screen showed early comes back unmerged: the caller builds
+/// its history on another thread while the live output goes on (typing
+/// shows at once), then prepends it.
 async fn fresh(endpoint:&str, client:&Client, session:&str, block:&str, terminal:&Mutex<Terminal>, notify:&dyn Fn(Event),
-    shown:&mut dyn FnMut(), defer:bool)
-    -> Result<(transport::Socket, wire::Welcome, u64, wire::ApcParser, Option<ghostty_vt::Terminal>)> {
+    shown:&mut dyn FnMut())
+    -> Result<(transport::Socket, wire::Welcome, u64, wire::ApcParser, Option<Pending>)> {
     let (ticket,mut ws)=tokio::try_join!(
         client.call("data.connect",json!({"session_id":session,"block_id":block,"data_ref_id":"terminal","subprotocol":wire::PROTOCOL})),
         transport::socket(endpoint,"/api/data",wire::PROTOCOL)
@@ -297,24 +332,25 @@ async fn fresh(endpoint:&str, client:&Client, session:&str, block:&str, terminal
             crate::restore::restore(screen,&mut terminal.lock().unwrap()).is_ok()
         });
         if early {shown_early=true;shown();if timing {eprintln!("rex-timing {block}: screen after {:?}, {offset} bytes",start.elapsed());}}
-        if let Some((snapshot,tail))=complete {
-            if timing {eprintln!("rex-timing {block}: snapshot after {:?}, {offset} bytes",start.elapsed());}
-            if shown_early && defer {
+        match complete {
+            Some(Loaded::Deferred{screen,channel,marker,tail}) => {
+                anyhow::ensure!(shown_early,"Rex snapshot screen not shown");
+                let token=endpoint.strip_prefix("bridge://").context("deferred Rex history without a bridge")?;
+                let history=crate::bridge::history(token,channel)?;
+                feed(terminal,&mut parser,&tail,notify,None)?;
+                if timing {eprintln!("rex-timing {block}: live after {:?}, {offset} bytes (history comes apart)",start.elapsed());}
+                return Ok((ws,welcome,offset-marker as u64,parser,Some(Pending::Bridge{screen,history})));
+            }
+            Some(Loaded::Whole(snapshot,tail)) => {
+                if timing {eprintln!("rex-timing {block}: snapshot after {:?}, {offset} bytes",start.elapsed());}
+                let pending=if shown_early {Some(Pending::Snapshot(snapshot))} else {
+                    crate::restore::restore(snapshot,&mut terminal.lock().unwrap())?;None
+                };
                 feed(terminal,&mut parser,&tail,notify,None)?;
                 if timing {eprintln!("rex-timing {block}: live after {:?} (history follows)",start.elapsed());}
-                return Ok((ws,welcome,offset,parser,Some(snapshot)));
+                return Ok((ws,welcome,offset,parser,pending));
             }
-            if shown_early {
-                let (config,size)={let t=terminal.lock().unwrap();(t.get_config(),t.get_size())};
-                let history=crate::restore::history(snapshot,config,size)?;
-                if timing {eprintln!("rex-timing {block}: history built after {:?}",start.elapsed());}
-                crate::restore::merge_history(history,&mut terminal.lock().unwrap())?;
-            } else {
-                crate::restore::restore(snapshot,&mut terminal.lock().unwrap())?;
-            }
-            feed(terminal,&mut parser,&tail,notify,None)?;
-            if timing {eprintln!("rex-timing {block}: live after {:?}",start.elapsed());}
-            return Ok((ws,welcome,offset,parser,None));
+            None => {}
         }
     }
 }

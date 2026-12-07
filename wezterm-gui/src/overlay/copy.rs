@@ -1506,6 +1506,31 @@ impl CopyRenderable {
         self.select_to_cursor_pos();
     }
 
+    /// vim { and } (findpar): past the rows of text from the cursor, to the
+    /// first empty row (a row of blanks); else to the first or last row,
+    /// the last one at its last character.
+    fn paragraph(&mut self, forward: bool) {
+        let mut text = VimText::new(self.delegate.clone(), false);
+        if text.bottom <= text.top { return; }
+        let mut y = self.cursor.y.clamp(text.top, text.bottom - 1);
+        let mut skipped = false;
+        let mut first = true;
+        loop {
+            let empty = text.empty(y);
+            if !empty { skipped = true; }
+            if !first && skipped && empty { break; }
+            first = false;
+            let next = if forward { y + 1 } else { y - 1 };
+            if next < text.top || next >= text.bottom { break; }
+            y = next;
+        }
+        let last = y == text.bottom - 1;
+        let row = text.row(y);
+        self.cursor.x = if forward && last && row.len() >= 2 { row[row.len() - 2].0 } else { 0 };
+        self.cursor.y = y;
+        self.select_to_cursor_pos();
+    }
+
     fn sneak_scope(&self, forward: bool, from_y: StableRowIndex) -> Range<StableRowIndex> {
         let dims = self.delegate.get_dimensions();
         let top = self.viewport.unwrap_or(dims.physical_top);
@@ -2006,6 +2031,7 @@ impl Pane for CopyOverlay {
                     JumpBackward { prev_char } => render.jump(false, *prev_char, false),
                     Sneak { forward } => render.jump(*forward, false, true),
                     VimWord { motion, big } => render.vim_word(motion, *big),
+                    Paragraph { forward } => render.paragraph(*forward),
                     ReselectLast => render.reselect_last(),
                     GPrefix => render.pending_g = true,
                     ExitAtBottom => render.exit_at_bottom = true,

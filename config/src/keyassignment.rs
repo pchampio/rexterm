@@ -864,6 +864,9 @@ pub enum CopyModeAssignment {
     /// A vim word motion: motion "w", "b", "e" or "ge"; big for WORDs
     /// (W, B, E, gE: runs of non-blank characters).
     VimWord { motion: String, big: bool },
+    /// vim { and }: to the previous or next empty row after a paragraph
+    /// (rows of text); in visual mode they extend the selection.
+    Paragraph { forward: bool },
     /// vim gv: select again the last visual selection of this pane.
     ReselectLast,
     /// vim g: the next key says what: g (the top), v (gv), e and E (ge, gE).

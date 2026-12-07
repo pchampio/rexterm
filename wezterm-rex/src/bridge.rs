@@ -15,8 +15,26 @@ struct Bridge {
     channels: Mutex<HashMap<u64,flume::Sender<Option<Vec<u8>>>>>,
     /// The zlib stream of each channel whose data comes compressed ("z").
     inflate: Mutex<HashMap<u64,flate2::Decompress>>,
+    /// The history that tm sends apart from a data channel's stream
+    /// (`snapshot::DEFERRED`): its zlib stream and its bytes so far.
+    history_inflate: Mutex<HashMap<u64,flate2::Decompress>>,
+    histories: Mutex<HashMap<u64,HistorySlot>>,
+}
+struct HistorySlot {
+    bytes: Vec<u8>,
+    tx: flume::Sender<Vec<u8>>,
+    rx: flume::Receiver<Vec<u8>>,
+}
+impl HistorySlot {
+    fn new()->Self {let (tx,rx)=flume::bounded(1);Self{bytes:vec![],tx,rx}}
 }
 impl Bridge {
+    /// Drop what a closed channel left: a history not complete never comes.
+    fn forget(&self,id:u64) {
+        self.inflate.lock().unwrap().remove(&id);
+        self.history_inflate.lock().unwrap().remove(&id);
+        self.histories.lock().unwrap().remove(&id);
+    }
     fn send_frame(&self,message:Value)->Result<()> {
         let _output=self.output.lock().unwrap();
         if self.closed.load(Ordering::Acquire) {return Ok(());}
@@ -29,13 +47,36 @@ pub fn register(token: String, send: SendFrame) -> Result<()> {
     ensure!(token.len()==32 && token.bytes().all(|b|b.is_ascii_hexdigit()),"invalid Rex bridge token");
     let mut all=BRIDGES.lock().unwrap();
     ensure!(!all.contains_key(&token),"Rex bridge already exists");
-    all.insert(token,Arc::new(Bridge{send,output:Mutex::new(()),closed:AtomicBool::new(false),next:AtomicU64::new(1),channels:Mutex::new(HashMap::new()),inflate:Mutex::new(HashMap::new())}));
+    all.insert(token,Arc::new(Bridge{send,output:Mutex::new(()),closed:AtomicBool::new(false),next:AtomicU64::new(1),channels:Mutex::new(HashMap::new()),inflate:Mutex::new(HashMap::new()),
+        history_inflate:Mutex::new(HashMap::new()),histories:Mutex::new(HashMap::new())}));
     Ok(())
 }
 pub fn receive(token:&str, message:Value) -> Result<()> {
     let bridge=BRIDGES.lock().unwrap().get(token).cloned().context("detached Rex bridge")?;
     let id=message["id"].as_u64().context("Rex bridge channel")?;
     let channel=bridge.channels.lock().unwrap().get(&id).cloned();
+    if message["type"]=="history" {
+        let encoded=message["data"].as_str().context("Rex bridge history")?;
+        ensure!(encoded.len()<=65536,"Rex bridge frame too large");
+        // tm sends the history only as fast as these come back, so that it
+        // never fills the link ahead of the live output.
+        bridge.send_frame(json!({"type":"history_ack","id":id,"n":encoded.len()})).ok();
+        if channel.is_none() {return Ok(());}
+        let mut bytes=STANDARD.decode(encoded)?;
+        if message["z"].as_u64()==Some(1) {
+            let mut inflate=bridge.history_inflate.lock().unwrap();
+            bytes=inflate_frame(inflate.entry(id).or_insert_with(||flate2::Decompress::new(true)),&bytes)?;
+        }
+        let mut histories=bridge.histories.lock().unwrap();
+        let slot=histories.entry(id).or_insert_with(HistorySlot::new);
+        ensure!(slot.bytes.len()+bytes.len()<=256*1024*1024,"Rex history exceeds 256 MiB");
+        slot.bytes.extend_from_slice(&bytes);
+        if message["end"].as_u64()==Some(1) {
+            slot.tx.try_send(std::mem::take(&mut slot.bytes)).ok();
+            bridge.history_inflate.lock().unwrap().remove(&id);
+        }
+        return Ok(());
+    }
     if let Some(channel)=channel {
         let data=match message["type"].as_str() {
             Some("data")=> {
@@ -47,7 +88,7 @@ pub fn receive(token:&str, message:Value) -> Result<()> {
                     Some(inflate_frame(inflate.entry(id).or_insert_with(||flate2::Decompress::new(true)),&bytes)?)
                 } else {Some(bytes)}
             },
-            Some("closed")=>{bridge.inflate.lock().unwrap().remove(&id);None},
+            Some("closed")=>{bridge.forget(id);None},
             Some("opened")=>return Ok(()),
             _=>anyhow::bail!("invalid Rex bridge message"),
         };
@@ -87,6 +128,14 @@ pub fn close(token:&str) {
         bridge.channels.lock().unwrap().clear();
     }
 }
+/// The history that tm sends apart for the bridge channel `id` (named in a
+/// `snapshot::DEFERRED` record): the receiver gets all of it at once, or
+/// disconnects if the channel closes first.
+pub fn history(token:&str, id:u64) -> Result<flume::Receiver<Vec<u8>>> {
+    let bridge=BRIDGES.lock().unwrap().get(token).cloned().context("Rex attachment is no longer active")?;
+    ensure!(bridge.channels.lock().unwrap().contains_key(&id),"Rex bridge channel closed");
+    Ok(bridge.histories.lock().unwrap().entry(id).or_insert_with(HistorySlot::new).rx.clone())
+}
 pub async fn connect(token:&str)->Result<tokio::io::DuplexStream> {
     let bridge=BRIDGES.lock().unwrap().get(token).cloned().context("Rex attachment is no longer active")?;
     let id=bridge.next.fetch_add(1,Ordering::Relaxed);
@@ -117,6 +166,7 @@ pub async fn connect(token:&str)->Result<tokio::io::DuplexStream> {
         };
         tokio::select!{_=outgoing=>{},_=incoming=>{}}
         bridge.channels.lock().unwrap().remove(&id);
+        bridge.forget(id);
         bridge.send_frame(json!({"type":"close","id":id})).ok();
     });
     Ok(local)
@@ -160,6 +210,33 @@ mod tests {
         assert!(bridge.inflate.lock().unwrap().is_empty());
         close(token);
     }
+    #[test]
+    fn deferred_history_is_acked_and_comes_whole() {
+        let token="b948ce02f43346eebeea000000000004";
+        let frames=Arc::new(Mutex::new(Vec::new()));let output=frames.clone();
+        register(token.into(),Arc::new(move |message|{output.lock().unwrap().push(message);Ok(())})).unwrap();
+        let bridge=BRIDGES.lock().unwrap().get(token).unwrap().clone();
+        let (tx,_rx)=flume::bounded(8);
+        bridge.channels.lock().unwrap().insert(1,tx.clone());
+        bridge.channels.lock().unwrap().insert(2,tx);
+        let history=history(token,1).unwrap();
+        let mut deflate=flate2::Compress::new(flate2::Compression::fast(),true);
+        for (part,end) in [(&b"older lines "[..],0),(&b"newer lines"[..],1)] {
+            let mut frame=Vec::with_capacity(1024);
+            deflate.compress_vec(part,&mut frame,flate2::FlushCompress::Sync).unwrap();
+            assert!(history.try_recv().is_err());
+            receive(token,json!({"type":"history","id":1,"z":1,"end":end,"data":STANDARD.encode(&frame)})).unwrap();
+        }
+        assert_eq!(history.try_recv().unwrap(),b"older lines newer lines");
+        assert_eq!(frames.lock().unwrap().iter().filter(|m|m["type"]=="history_ack" && m["id"]==1).count(),2);
+        // A channel that closes before its history ends: nothing comes.
+        let other=history_of(token,2);
+        receive(token,json!({"type":"history","id":2,"data":STANDARD.encode(b"part")})).unwrap();
+        receive(token,json!({"type":"closed","id":2})).unwrap();
+        assert!(matches!(other.try_recv(),Err(flume::TryRecvError::Disconnected)));
+        close(token);
+    }
+    fn history_of(token:&str,id:u64)->flume::Receiver<Vec<u8>> {history(token,id).unwrap()}
     #[test]
     fn detach_is_final_even_when_channel_tasks_are_pending() {
         let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();

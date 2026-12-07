@@ -185,6 +185,7 @@ pub fn history(mut source: Snapshot, config: Arc<dyn TerminalConfiguration>, siz
 
 /// Put the history in the primary screen of `native`. Nothing reached
 /// `native` since `restore` showed the same snapshot's screen.
+#[cfg(test)]
 pub fn merge_history(mut history: History, native: &mut Terminal) -> Result<()> {
     native.cancel_resize_preview();
     native.increment_seqno();
@@ -340,7 +341,7 @@ mod tests {
         let staged={
             let bytes=snapshot::encode(&source()).unwrap().to_vec();
             let mut buffer=crate::snapshot::SnapshotBuffer::default();
-            let (full,tail)=buffer.push(&bytes).unwrap().unwrap();assert!(tail.is_empty());
+            let Some(crate::snapshot::Loaded::Whole(full,tail))=buffer.push(&bytes).unwrap() else {panic!("whole")};assert!(tail.is_empty());
             let screen=buffer.take_ready().expect("READY screen");
             let mut n=native();restore(screen,&mut n).unwrap();
             let h=history(full,n.get_config(),n.get_size()).unwrap();merge_history(h,&mut n).unwrap();
@@ -377,7 +378,7 @@ mod tests {
             let mut native=Terminal::new(TerminalSize{cols:160,rows:50,pixel_width:1280,pixel_height:800,dpi:96},Arc::new(Big),"WezTerm","test",Box::new(std::io::sink()));
             let t2=std::time::Instant::now();restore(decoded,&mut native).unwrap();let res=t2.elapsed();
             let mut staged=Terminal::new(TerminalSize{cols:160,rows:50,pixel_width:1280,pixel_height:800,dpi:96},Arc::new(Big),"WezTerm","test",Box::new(std::io::sink()));
-            let t4=std::time::Instant::now();let mut buffer=crate::snapshot::SnapshotBuffer::default();let (full,_)=buffer.push(&wire).unwrap().unwrap();
+            let t4=std::time::Instant::now();let mut buffer=crate::snapshot::SnapshotBuffer::default();let Some(crate::snapshot::Loaded::Whole(full,_))=buffer.push(&wire).unwrap() else {panic!("whole")};
             restore(buffer.take_ready().unwrap(),&mut staged).unwrap();let screen=t4.elapsed();
             let t5=std::time::Instant::now();let h=history(full,staged.get_config(),staged.get_size()).unwrap();let built=t5.elapsed();
             let t6=std::time::Instant::now();merge_history(h,&mut staged).unwrap();let merged=t6.elapsed();
