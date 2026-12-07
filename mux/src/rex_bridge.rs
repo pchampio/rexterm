@@ -83,7 +83,11 @@ async fn attach(pane_id:PaneId,token:String,session:String,request:Value)->Resul
     let dynamic:Arc<dyn Domain>=domain.clone();mux.add_domain(&dynamic);
     // Acknowledge before waiting for the server so a slow attachment cannot
     // make the shell helper time out and resume interpreting transport bytes.
-    let mut reply=serde_json::to_vec(&serde_json::json!({"type":"attached","token":token}))?;
+    // compress: the helper (tm) may send its data zlib-compressed.
+    let zlib=request["compress"].as_array().is_some_and(|all|all.iter().any(|c|c=="zlib"));
+    let mut reply=serde_json::json!({"type":"attached","token":token});
+    if zlib {reply["compress"]="zlib".into();}
+    let mut reply=serde_json::to_vec(&reply)?;
     reply.push(b'\n');pane.writer().write_all(&reply)?;
     if let Err(e)=domain.attach(Some(window)).await {
         domain.detach().ok();return Err(e);

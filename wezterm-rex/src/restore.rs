@@ -8,7 +8,9 @@
 //!
 //! On attach the server sends the screen first (READY), then the history.
 //! `restore` shows the screen at READY; `history` builds the history lines
-//! away from the live terminal and `merge_history` swaps them in.
+//! away from the live terminal and `merge_history` swaps them in, or
+//! `prepend_history` puts them above what the terminal shows by then (the
+//! live output goes on while the history is built).
 use anyhow::Result;
 use std::sync::Arc;
 use termwiz::{cell::{Blink, Cell as NativeCell, CellAttributes, Intensity, Underline},
@@ -149,7 +151,19 @@ fn fix_lines(view: &Snapshot, native: &mut Terminal, seq: SequenceNo) -> Result<
 /// terminal so the live one stays unlocked meanwhile.
 pub struct History {
     lines: Vec<Line>,
+    /// The screen rows: the last `rows` of `lines`.
+    rows: usize,
     view: Snapshot,
+}
+
+/// A snapshot or a history moved to the thread that builds the history. The
+/// Ghostty terminal in it has a single owner and is used by one thread at a
+/// time (it is only moved), which is what Send needs.
+pub struct Moved<T>(pub T);
+unsafe impl<T> Send for Moved<T> {}
+impl<T> Moved<T> {
+    /// The value (a method, so that a closure takes the whole Moved).
+    pub fn into_inner(self) -> T { self.0 }
 }
 
 /// Build the history of `source` (the complete snapshot whose screen
@@ -166,7 +180,7 @@ pub fn history(mut source: Snapshot, config: Arc<dyn TerminalConfiguration>, siz
     scratch.advance_bytes(&bytes);
     let seq=scratch.current_seqno();
     fix_lines(&source,&mut scratch,seq)?;
-    Ok(History{lines:scratch.screen_mut().take_remote_lines(),view:source})
+    Ok(History{lines:scratch.screen_mut().take_remote_lines(),rows:size.rows,view:source})
 }
 
 /// Put the history in the primary screen of `native`. Nothing reached
@@ -176,6 +190,22 @@ pub fn merge_history(mut history: History, native: &mut Terminal) -> Result<()> 
     native.increment_seqno();
     let seq=native.current_seqno();
     native.primary_screen_mut().import_remote_lines(history.lines,seq);
+    if !native.is_alt_screen_active() {
+        import_images(&mut history.view,native)?;
+    }
+    native.make_all_lines_dirty();
+    Ok(())
+}
+/// Put the history (without its screen rows) above the primary screen of
+/// `native` and the lines that scrolled into its scrollback since `restore`
+/// showed the same snapshot's screen.
+pub fn prepend_history(mut history: History, native: &mut Terminal) -> Result<()> {
+    native.cancel_resize_preview();
+    native.increment_seqno();
+    let seq=native.current_seqno();
+    let older=history.lines.len().saturating_sub(history.rows);
+    history.lines.truncate(older);
+    native.primary_screen_mut().prepend_remote_lines(history.lines,seq);
     if !native.is_alt_screen_active() {
         import_images(&mut history.view,native)?;
     }
@@ -230,6 +260,23 @@ mod tests {
         let text=text(&native);assert!(text.contains("ROW_0\nROW_1\n"),"{text:?}");assert!(text.contains("RED_LIVE"),"{text:?}");
         let line=native.screen().lines_in_phys_range(0..native.screen().scrollback_rows()).into_iter().find(|l|l.as_str().contains("RED_LIVE")).unwrap();
         assert_eq!(line.visible_cells().next().unwrap().attrs().foreground(),termwiz::color::ColorAttribute::PaletteIndex(1));
+    }
+    #[test]
+    fn history_goes_above_output_that_came_while_it_was_built() {
+        // The screen shows at READY, typing and output go on, then the
+        // history of the same snapshot arrives.
+        let mut full=Vec::new();for i in 0..30 {full.extend(format!("ROW_{i}\r\n").as_bytes());}
+        full.extend(b"PROMPT$ ");
+        let ready=snapshot(b"ROW_26\r\nROW_27\r\nROW_28\r\nROW_29\r\nPROMPT$ ");
+        let mut native=native();restore(ready,&mut native).unwrap();
+        native.advance_bytes(b"typed\r\nOUT_1\r\nOUT_2\r\n$ ");
+        let history=history(snapshot(&full),Arc::new(Config),native.get_size()).unwrap();
+        prepend_history(history,&mut native).unwrap();
+        let text=text(&native);
+        let rows:Vec<String>=(0..30).map(|i|format!("ROW_{i}")).collect();
+        let expected=format!("{}\nPROMPT$ typed\nOUT_1\nOUT_2\n$",rows.join("\n"));
+        assert!(text.starts_with(&expected),"{text:?}");
+        assert_eq!(text.matches("ROW_26").count(),1,"{text:?}");
     }
     #[test]
     fn restore_both_screens_saved_cursor_and_partial_osc() {

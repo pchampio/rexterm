@@ -407,6 +407,19 @@ impl Screen {
         self.stable_row_index_offset=skipped;
     }
 
+    /// Put `lines` (older history) above every line there is, as scrollback;
+    /// the oldest go when there are more than the scrollback holds.
+    pub fn prepend_remote_lines(&mut self, lines: Vec<Line>, seqno: SequenceNo) {
+        let limit=self.physical_rows+scrollback_size(&self.config,self.allow_scrollback);
+        let mut all:VecDeque<Line>=lines.into();
+        for line in all.iter_mut() {line.update_last_change_seqno(seqno);}
+        all.extend(self.lines.drain(..));
+        let skipped=all.len().saturating_sub(limit);
+        if skipped>0 {all.drain(..skipped);}
+        self.lines=all;
+        self.stable_row_index_offset=skipped;
+    }
+
     /// Take every line, history first, leaving the screen empty: the screen
     /// is a scratch copy whose lines go to another terminal.
     pub fn take_remote_lines(&mut self) -> Vec<Line> {

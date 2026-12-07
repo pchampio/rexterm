@@ -13,6 +13,8 @@ struct Bridge {
     closed: AtomicBool,
     next: AtomicU64,
     channels: Mutex<HashMap<u64,flume::Sender<Option<Vec<u8>>>>>,
+    /// The zlib stream of each channel whose data comes compressed ("z").
+    inflate: Mutex<HashMap<u64,flate2::Decompress>>,
 }
 impl Bridge {
     fn send_frame(&self,message:Value)->Result<()> {
@@ -27,7 +29,7 @@ pub fn register(token: String, send: SendFrame) -> Result<()> {
     ensure!(token.len()==32 && token.bytes().all(|b|b.is_ascii_hexdigit()),"invalid Rex bridge token");
     let mut all=BRIDGES.lock().unwrap();
     ensure!(!all.contains_key(&token),"Rex bridge already exists");
-    all.insert(token,Arc::new(Bridge{send,output:Mutex::new(()),closed:AtomicBool::new(false),next:AtomicU64::new(1),channels:Mutex::new(HashMap::new())}));
+    all.insert(token,Arc::new(Bridge{send,output:Mutex::new(()),closed:AtomicBool::new(false),next:AtomicU64::new(1),channels:Mutex::new(HashMap::new()),inflate:Mutex::new(HashMap::new())}));
     Ok(())
 }
 pub fn receive(token:&str, message:Value) -> Result<()> {
@@ -39,9 +41,13 @@ pub fn receive(token:&str, message:Value) -> Result<()> {
             Some("data")=> {
                 let encoded=message["data"].as_str().context("Rex bridge bytes")?;
                 ensure!(encoded.len()<=65536,"Rex bridge frame too large");
-                Some(STANDARD.decode(encoded)?)
+                let bytes=STANDARD.decode(encoded)?;
+                if message["z"].as_u64()==Some(1) {
+                    let mut inflate=bridge.inflate.lock().unwrap();
+                    Some(inflate_frame(inflate.entry(id).or_insert_with(||flate2::Decompress::new(true)),&bytes)?)
+                } else {Some(bytes)}
             },
-            Some("closed")=>None,
+            Some("closed")=>{bridge.inflate.lock().unwrap().remove(&id);None},
             Some("opened")=>return Ok(()),
             _=>anyhow::bail!("invalid Rex bridge message"),
         };
@@ -51,6 +57,25 @@ pub fn receive(token:&str, message:Value) -> Result<()> {
         }
     }
     Ok(())
+}
+/// The bytes of one compressed frame: the frame ends with a sync flush, so
+/// all of its input comes out now.
+fn inflate_frame(stream:&mut flate2::Decompress, input:&[u8]) -> Result<Vec<u8>> {
+    // A frame holds 32 KiB of data at most; more is not from tm.
+    const LIMIT:usize=1024*1024;
+    let mut output=Vec::with_capacity(input.len()*4+64);
+    let mut used=0;
+    loop {
+        if output.len()==output.capacity() {
+            ensure!(output.len()<LIMIT,"Rex bridge frame inflates too much");
+            output.reserve(output.len().max(4096));
+        }
+        let (read,written)=(stream.total_in(),stream.total_out());
+        let status=stream.decompress_vec(&input[used..],&mut output,flate2::FlushDecompress::Sync)?;
+        used+=(stream.total_in()-read) as usize;
+        if status==flate2::Status::StreamEnd || (used==input.len() && output.len()<output.capacity()) {return Ok(output);}
+        ensure!(stream.total_in()>read || stream.total_out()>written || output.len()==output.capacity(),"corrupt Rex bridge frame");
+    }
 }
 pub fn close(token:&str) {
     if let Some(bridge)=BRIDGES.lock().unwrap().remove(token) {
@@ -112,6 +137,27 @@ mod tests {
         assert!(receive(token,frame.clone()).unwrap_err().to_string().contains("queue full"));
         drop(rx);
         receive(token,frame).unwrap();
+        close(token);
+    }
+    #[test]
+    fn compressed_frames_come_out_whole_one_stream_per_channel() {
+        let token="b948ce02f43346eebeea000000000003";
+        register(token.into(),Arc::new(|_|Ok(()))).unwrap();
+        let bridge=BRIDGES.lock().unwrap().get(token).unwrap().clone();
+        let (tx,rx)=flume::bounded(8);
+        bridge.channels.lock().unwrap().insert(1,tx);
+        // As tm sends it: one zlib stream, a sync flush after each frame.
+        let mut deflate=flate2::Compress::new(flate2::Compression::fast(),true);
+        let first:Vec<u8>=(0..30000u32).flat_map(|i|format!("line {i} of a long history\n").into_bytes()).take(32*1024).collect();
+        for data in [first.clone(),b"typed".to_vec()] {
+            let mut frame=Vec::with_capacity(data.len()+1024);
+            deflate.compress_vec(&data,&mut frame,flate2::FlushCompress::Sync).unwrap();
+            assert!(frame.len()<data.len().max(64));
+            receive(token,json!({"type":"data","id":1,"z":1,"data":STANDARD.encode(&frame)})).unwrap();
+            assert_eq!(rx.try_recv().unwrap().unwrap(),data);
+        }
+        receive(token,json!({"type":"closed","id":1})).unwrap();
+        assert!(bridge.inflate.lock().unwrap().is_empty());
         close(token);
     }
     #[test]

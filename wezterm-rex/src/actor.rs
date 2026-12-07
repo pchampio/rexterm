@@ -113,11 +113,34 @@ impl Actor {
                         publish(&term, &shared); notify(Event::Updated);
                         ready_tx.try_send(Ok(())).ok();
                     };
-                    let (mut ws, mut welcome, mut offset, mut parser) = fresh(&endpoint, &client, &session, &block, &term, &*notify, &mut shown).await?;
+                    let (mut ws, mut welcome, mut offset, mut parser, pending) = fresh(&endpoint, &client, &session, &block, &term, &*notify, &mut shown, true).await?;
                     shown();
+                    // The history of a long scrollback takes a while to
+                    // build: on its own thread, while the output goes on.
+                    let (history_tx,history_rx)=flume::bounded(1);
+                    let mut history_due=false;
+                    if let Some(snapshot)=pending {
+                        let (config,size)={let t=term.lock().unwrap();(t.get_config(),t.get_size())};
+                        let job=crate::restore::Moved((snapshot,config));
+                        history_due=std::thread::Builder::new().name("rex-history".into()).spawn(move || {
+                            let (snapshot,config)=job.into_inner();
+                            history_tx.send(crate::restore::Moved(crate::restore::history(snapshot,config,size))).ok();
+                        }).is_ok();
+                    }
                     let mut hold_timer=tokio::time::interval(Duration::from_millis(50));
                     loop {
                         tokio::select! {
+                            built=history_rx.recv_async(), if history_due => {
+                                history_due=false;
+                                if let Ok(crate::restore::Moved(Ok(history)))=built {
+                                    let size=*resize_target.lock().unwrap();
+                                    {let mut t=term.lock().unwrap();
+                                        // A history that does not fit is only lost scrollback.
+                                        crate::restore::prepend_history(history,&mut t).ok();
+                                        if let Some(size)=size {t.preview_resize(size);}}
+                                    publish(&term,&shared);notify(Event::Updated);
+                                }
+                            },
                             _=hold_timer.tick(), if term.lock().unwrap().has_pending_synchronized_output() => {
                                 let size=*resize_target.lock().unwrap();
                                 let changed={let mut t=term.lock().unwrap();t.cancel_resize_preview();
@@ -157,7 +180,7 @@ impl Actor {
                                             }
                                             if client.is_connected() {
                                                 let mut shown=||{publish(&term,&shared);notify(Event::Updated);};
-                                                if let Ok((socket,w,received,p))=fresh(&endpoint,&client,&session,&block,&term,&*notify,&mut shown).await {
+                                                if let Ok((socket,w,received,p,_))=fresh(&endpoint,&client,&session,&block,&term,&*notify,&mut shown,false).await {
                                                     return Ok((socket,w,Some((received,p))));
                                                 }
                                             }
@@ -169,7 +192,8 @@ impl Actor {
                                     };
                                     ws=socket; welcome=w;
                                     if let Some((received,p))=fresh {
-                                        offset=received;parser=p;
+                                        // A fresh snapshot has its own history: not the one being built.
+                                        offset=received;parser=p;history_due=false;
                                         if let Some(size)=*resize_target.lock().unwrap() {term.lock().unwrap().preview_resize(size);}
                                     }
                                     publish(&term,&shared); notify(Event::Updated);
@@ -248,9 +272,13 @@ fn feed(term: &Mutex<Terminal>, parser: &mut wire::ApcParser, bytes: &[u8], noti
     if let Some(size)=target.as_ref().and_then(|target|**target) {t.preview_resize(size);}
     Ok(())
 }
+/// Open the block's data stream and load its snapshot into `terminal`. With
+/// `defer`, a snapshot whose screen showed early comes back unmerged: the
+/// caller builds its history on another thread while the live output goes
+/// on (typing shows at once), then prepends it.
 async fn fresh(endpoint:&str, client:&Client, session:&str, block:&str, terminal:&Mutex<Terminal>, notify:&dyn Fn(Event),
-    shown:&mut dyn FnMut())
-    -> Result<(transport::Socket, wire::Welcome, u64, wire::ApcParser)> {
+    shown:&mut dyn FnMut(), defer:bool)
+    -> Result<(transport::Socket, wire::Welcome, u64, wire::ApcParser, Option<ghostty_vt::Terminal>)> {
     let (ticket,mut ws)=tokio::try_join!(
         client.call("data.connect",json!({"session_id":session,"block_id":block,"data_ref_id":"terminal","subprotocol":wire::PROTOCOL})),
         transport::socket(endpoint,"/api/data",wire::PROTOCOL)
@@ -258,6 +286,8 @@ async fn fresh(endpoint:&str, client:&Client, session:&str, block:&str, terminal
     let welcome=wire::handshake(&mut ws,ticket["ticket"].as_str().context("missing data ticket")?).await?;
     let mut offset=0;let mut decoder=SnapshotBuffer::default();let mut parser=wire::ApcParser::new(welcome.nonce);
     let mut shown_early=false;
+    // WEZTERM_REX_TIMING=1: how long each part of the load takes, on stderr.
+    let timing=std::env::var_os("WEZTERM_REX_TIMING").is_some();let start=std::time::Instant::now();
     loop {
         let bytes=tokio::time::timeout(Duration::from_secs(15),wire::next_binary(&mut ws)).await??;
         offset+=bytes.len() as u64;
@@ -266,17 +296,25 @@ async fn fresh(endpoint:&str, client:&Client, session:&str, block:&str, terminal
             // A screen that cannot be shown early still comes with the rest.
             crate::restore::restore(screen,&mut terminal.lock().unwrap()).is_ok()
         });
-        if early {shown_early=true;shown();}
+        if early {shown_early=true;shown();if timing {eprintln!("rex-timing {block}: screen after {:?}, {offset} bytes",start.elapsed());}}
         if let Some((snapshot,tail))=complete {
+            if timing {eprintln!("rex-timing {block}: snapshot after {:?}, {offset} bytes",start.elapsed());}
+            if shown_early && defer {
+                feed(terminal,&mut parser,&tail,notify,None)?;
+                if timing {eprintln!("rex-timing {block}: live after {:?} (history follows)",start.elapsed());}
+                return Ok((ws,welcome,offset,parser,Some(snapshot)));
+            }
             if shown_early {
                 let (config,size)={let t=terminal.lock().unwrap();(t.get_config(),t.get_size())};
                 let history=crate::restore::history(snapshot,config,size)?;
+                if timing {eprintln!("rex-timing {block}: history built after {:?}",start.elapsed());}
                 crate::restore::merge_history(history,&mut terminal.lock().unwrap())?;
             } else {
                 crate::restore::restore(snapshot,&mut terminal.lock().unwrap())?;
             }
             feed(terminal,&mut parser,&tail,notify,None)?;
-            return Ok((ws,welcome,offset,parser));
+            if timing {eprintln!("rex-timing {block}: live after {:?}",start.elapsed());}
+            return Ok((ws,welcome,offset,parser,None));
         }
     }
 }
