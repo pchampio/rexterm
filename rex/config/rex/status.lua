@@ -152,7 +152,8 @@ function M.apply(config, wezterm, module_dir)
   end
   -- Built-in Tailscale of the pane's Rex server, for the bottom-right
   -- Tailscale button: the number of apps connected over the tailnet (text
-  -- '0', '1'...), 'sign in', or '' when Tailscale is off. Asked at most every 5 s (server.status, then client.list while
+  -- '1', '2'...), 'sign in', or '' when Tailscale is off or no app is
+  -- connected (no button then). Asked at most every 5 s (server.status, then client.list while
   -- Tailscale runs), kept per Rex domain. REX_TAILSCALE_TEST_STATUS names a
   -- JSON file {tailscale=..., clients=...} that tests use instead.
   local function tailscale_indicator(pane,c)
@@ -186,7 +187,8 @@ function M.apply(config, wezterm, module_dir)
           if not apps[id] then apps[id]=true;count=count+1 end
         end
       end
-      text=tostring(count)
+      -- No app connected: no button (prefix a T still opens Tailscale).
+      text=count>0 and tostring(count) or ''
     elseif type(ts)=='table' and (ts.state=='needs_login' or ts.state=='needs_machine_approval') then
       text='sign in'
     end

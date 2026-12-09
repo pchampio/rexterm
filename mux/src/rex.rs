@@ -410,6 +410,20 @@ impl RexDomain {
             return self.detach();
         }
         {
+            // Who owns each block: a pane that another client took claims it
+            // again on the next key press (RexPane::claim).
+            let state = self.state.lock();
+            for win in view["windows"].as_array().into_iter().flatten() {
+                for layer in win["layers"].as_array().into_iter().flatten() {
+                    for block in layer["blocks"].as_array().into_iter().flatten() {
+                        if let Some(pane)=block["block_id"].as_str().and_then(|b|state.panes.get(b)) {
+                            *pane.owner.lock()=block["owner"].as_str().map(str::to_owned);
+                        }
+                    }
+                }
+            }
+        }
+        {
             let mut state = self.state.lock();
             for win in view["windows"].as_array_mut().context("windows")? {
                 let wid = win["window_id"].as_str().unwrap_or_default().to_owned();
@@ -1687,6 +1701,8 @@ pub struct RexPane {
     resize_send: Mutex<ResizeSend>,
     /// An agent shell: a server block that no server window holds.
     detached: AtomicBool,
+    /// The block's owner as the last view gave it (None: not known yet).
+    owner: Mutex<Option<String>>,
 }
 /// A separator drag changes the size on every pointer step. The local
 /// terminal follows each step. The server gets at most one size per
@@ -1828,6 +1844,7 @@ impl RexPane {
             buffer_key,
             vars,
             popup: Mutex::new(None),
+            owner: Mutex::new(None),
             resize_send: Mutex::new(ResizeSend::default()),
             detached: AtomicBool::new(false),
         }))
@@ -2198,6 +2215,41 @@ impl RexPane {
         }
         Ok(reply)
     }
+    /// Rex applies a size only from the block's owner (from another client,
+    /// when it becomes the owner). Another client of the session (another
+    /// window, the Rex app) may own the block: as the Rex app does, a key
+    /// press, click or paste here takes the block first (session.own_block,
+    /// take), and then the size of this pane applies.
+    fn claim(&self) {
+        let input=self.input.lock();
+        if input.suspended || self.dead.load(Ordering::Relaxed) || self.detached.load(Ordering::Relaxed) {return;}
+        let me=input.client.id();
+        if me.is_empty() {return;}
+        {
+            let mut owner=self.owner.lock();
+            if owner.as_deref()==Some(me.as_str()) {return;}
+            *owner=Some(me);
+        }
+        let reply=input.client.enqueue("session.own_block",json!({"session_id":input.session,"block_ids":[input.block],"mode":"take"}));
+        drop(input);
+        match reply {
+            Ok(reply)=>{
+                let id=self.id;
+                smol::spawn(async move {
+                    if let Err(error)=reply.await {
+                        log::warn!("Rex: taking the block of pane {id}: {error:#}");
+                        if let Some(pane)=Mux::get().get_pane(id) {
+                            if let Some(pane)=pane.downcast_ref::<RexPane>() {*pane.owner.lock()=None;}
+                        }
+                    }
+                }).detach();
+            }
+            Err(error)=>{log::warn!("Rex: taking a block: {error:#}");*self.owner.lock()=None;return;}
+        }
+        // After the claim on the same connection: it applies at once.
+        let size=*self.size.lock();
+        if let Err(error)=self.send_size(size) {log::debug!("Rex size after claim: {error:#}");}
+    }
     fn send_size(&self, size: TerminalSize) -> Result<()> {
         let input=self.input.lock();
         input.call("com.superlogical.terminal.resize",json!({"session_id":input.session,"block_id":input.block,"args":{"columns":size.cols,"rows":size.rows,"cell_width_px":(size.pixel_width/size.cols.max(1)).max(1),"cell_height_px":(size.pixel_height/size.rows.max(1)).max(1)}}))
@@ -2272,6 +2324,9 @@ impl RexPane {
                 _ => c.to_ascii_lowercase(),
             } as u32)
             .unwrap_or(0);
+        // A key press takes the block, as in the Rex app; a lone modifier
+        // (the Alt of a GUI shortcut such as Alt-h) does not.
+        if !release && !key.is_modifier() {self.claim();}
         self.send_input("key",json!({"key":name,"mods":modifiers(mods),"text":text,"consumed_mods":if mods.contains(KeyModifiers::SHIFT) && !text.is_empty(){"shift"}else{""},"unshifted_codepoint":unshifted,"composing":false,"action":if release{"release"}else{"press"}}))
     }
 }
@@ -2398,6 +2453,7 @@ impl Pane for RexPane {
     }
     fn send_paste(&self, text: &str) -> Result<()> {
         if self.detached.load(Ordering::Relaxed) { return Ok(()); }
+        self.claim();
         self.send_input("paste", json!({"text":text}))
     }
     fn reader(&self) -> Result<Option<Box<dyn std::io::Read + Send>>> {
@@ -2442,6 +2498,7 @@ impl Pane for RexPane {
             MouseButton::Middle => "middle",
             _ => "none",
         };
+        if matches!(e.kind,MouseEventKind::Press) {self.claim();}
         let mut payload=json!({"action":match e.kind{MouseEventKind::Press=>"press",MouseEventKind::Release=>"release",MouseEventKind::Move=>"motion"},"x":e.x,"y":e.y,"mods":modifiers(e.modifiers)});
         if button!="none" {payload["button"]=json!(button);}
         self.input.lock().event("mouse",payload)
