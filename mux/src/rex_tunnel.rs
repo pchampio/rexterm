@@ -4,8 +4,9 @@
 //! Rex server the way `rex -S ssh://HOST` does: an `ssh -N -L LOCAL:REMOTE`
 //! forward of the server's Unix socket, and plain Rex connections to LOCAL.
 //! The forward uses the options of the pane's own ssh command, so the same
-//! config, keys and ControlMaster apply: with a master, it joins the pane's
-//! SSH connection and needs no new login. Nothing goes through the terminal.
+//! config, keys and ControlMaster apply: with a running master, it joins the
+//! pane's SSH connection and needs no new login, and the master holds the
+//! forward. Nothing goes through the terminal.
 use anyhow::{Context, Result, bail};
 use std::{
     path::{Path, PathBuf},
@@ -130,17 +131,41 @@ impl Tunnel {
         command
     }
 
+    /// Whether a ControlMaster runs for the host: the forward then joins it
+    /// (ssh hands the forward to the master and ends at once).
+    fn master(&self) -> bool {
+        self.command()
+            .args(["-o", "BatchMode=yes", "-O", "check", "--", &self.destination])
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
     fn start(&self) -> Result<()> {
         if let Some(mut old) = self.child.lock().unwrap().take() {
             old.kill().ok();
             old.wait().ok();
         }
-        std::fs::remove_file(&self.local).ok();
         let forward = format!("{}:{}", self.local.display(), self.remote);
+        let shared = self.master();
+        if shared && self.shared.load(Ordering::Acquire) {
+            // A restart: the forward of the same path may be left in the master.
+            self.command()
+                .args(["-O", "cancel", "-L", &forward, "--", &self.destination])
+                .stderr(Stdio::null())
+                .status()
+                .ok();
+        }
+        std::fs::remove_file(&self.local).ok();
         let mut child = Command::new(&self.program);
         // ssh uses the first value of an option: these come before the
-        // pane's own options.
-        child.args(["-o", "Compression=no"]).args(&self.options).stdin(Stdio::null()).stdout(Stdio::null());
+        // pane's own options. ControlMaster=no: join a running master, but
+        // never become one (closing the forward must not end other sessions).
+        child
+            .args(["-o", "Compression=no", "-o", "ControlMaster=no"])
+            .args(&self.options)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null());
         let mut child = child
             .args(["-N", "-T", "-o", "ExitOnForwardFailure=yes", "-o", "StreamLocalBindUnlink=yes",
                 "-o", "StreamLocalBindMask=0177", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=15",
@@ -151,9 +176,7 @@ impl Tunnel {
         let deadline = Instant::now() + Duration::from_secs(12);
         loop {
             if let Some(status) = child.try_wait()? {
-                // With a ControlMaster, ssh hands the forward to the master
-                // and ends at once.
-                if status.success() && self.local.exists() {
+                if shared && status.success() && self.local.exists() {
                     self.shared.store(true, Ordering::Release);
                     return Ok(());
                 }
@@ -164,8 +187,10 @@ impl Tunnel {
                 }
                 bail!("ssh -L ended ({status}): {}", error.trim());
             }
+            // With a master, the socket is the master's (ssh ends a moment
+            // later, and alive() asks the master).
             if self.local.exists() {
-                self.shared.store(false, Ordering::Release);
+                self.shared.store(shared, Ordering::Release);
                 *self.child.lock().unwrap() = Some(child);
                 return Ok(());
             }
@@ -181,13 +206,13 @@ impl Tunnel {
     fn alive(&self) -> bool {
         if self.shared.load(Ordering::Acquire) {
             // The master holds the forward: ask it whether it still runs.
-            return self.local.exists()
-                && self
-                    .command()
-                    .args(["-O", "check", "--", &self.destination])
-                    .stderr(Stdio::null())
-                    .status()
-                    .is_ok_and(|s| s.success());
+            // The ssh that handed it over ends by itself: reap it.
+            let mut child = self.child.lock().unwrap();
+            if child.as_mut().is_some_and(|c| c.try_wait().is_ok_and(|s| s.is_some())) {
+                *child = None;
+            }
+            drop(child);
+            return self.local.exists() && self.master();
         }
         self.child
             .lock()
