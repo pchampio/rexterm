@@ -972,7 +972,7 @@ impl wezterm_term::DeviceControlHandler for LocalPaneDCSHandler {
         match control {
             DeviceControlMode::ShortDeviceControl(packet)
                 if packet.intermediates == [b'+'] && packet.byte == b'r' => {
-                crate::rex_bridge::handle(self.pane_id, packet.data);
+                crate::rex_attach::handle(self.pane_id, packet.data);
             }
             DeviceControlMode::Enter(mode) => {
                 if !mode.ignored_extra_intermediates

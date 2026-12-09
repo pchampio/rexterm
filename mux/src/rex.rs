@@ -40,6 +40,9 @@ pub struct RexDomain {
     state: Mutex<State>,
     applying: smol::lock::Mutex<()>,
     attachment: Mutex<Option<(PaneId, WindowId, TabId)>>,
+    /// A control connection made before the first attach (the shell
+    /// attachment checks the server with it): attach uses it once.
+    connected: Mutex<Option<(Client, wezterm_rex::transport::Events)>>,
 }
 #[derive(Default)]
 struct State {
@@ -189,7 +192,11 @@ impl RexDomain {
             state: Mutex::new(State::default()),
             applying: smol::lock::Mutex::new(()),
             attachment: Mutex::new(None),
+            connected: Mutex::new(None),
         }
+    }
+    pub(crate) fn use_connection(&self, client: Client, events: wezterm_rex::transport::Events) {
+        *self.connected.lock() = Some((client, events));
     }
     pub(crate) fn bind_attachment(&self, pane: PaneId, window: WindowId, tab: TabId) {
         *self.attachment.lock()=Some((pane,window,tab));
@@ -1325,7 +1332,11 @@ impl Domain for RexDomain {
             return Ok(());
         }
         let attachment=self.attachment.lock().as_ref().map(|a|a.0);
-        let (client, events) = Client::connect(self.config.endpoint.clone()).await?;
+        let connected=self.connected.lock().take().filter(|(c,_)|c.is_connected());
+        let (client, events) = match connected {
+            Some(connection) => connection,
+            None => Client::connect(self.config.endpoint.clone()).await?,
+        };
         let list = client.call("session.list", json!({})).await?;
         let session = list["sessions"]
             .as_array()
@@ -1461,7 +1472,7 @@ impl Domain for RexDomain {
                 if win.get_tab_idx_for_id(tab.tab_id()).is_none() {win.push_tab(&tab);}
                 if let Some(index)=win.get_tab_idx_for_id(tab.tab_id()) {win.remember_and_set_active_tab_idx(index);}
             }
-            crate::rex_bridge::release(source);
+            crate::rex_attach::release(source);
             // Closing the GUI removed its window before detaching domains.
             // Its hidden carrier tab must close too, otherwise an orphaned
             // local shell keeps the GUI process and SSH connection alive.

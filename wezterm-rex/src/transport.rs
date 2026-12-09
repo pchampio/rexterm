@@ -34,9 +34,7 @@ pub async fn socket(endpoint: &str, path: &str, protocol: &str) -> Result<Socket
     let _ = rustls::crypto::ring::default_provider().install_default();
     tokio::time::timeout(Duration::from_secs(10), async {
         let (mut url, stream): (_, Box<dyn Io>) =
-            if let Some(token) = endpoint.strip_prefix("bridge://") {
-                (url::Url::parse("ws://localhost")?, Box::new(crate::bridge::connect(token).await?))
-            } else if let Some(path) = endpoint.strip_prefix("unix://") {
+            if let Some(path) = endpoint.strip_prefix("unix://") {
                 (
                     url::Url::parse("ws://localhost")?,
                     Box::new(tokio::net::UnixStream::connect(path).await?),
@@ -64,6 +62,16 @@ pub async fn socket(endpoint: &str, path: &str, protocol: &str) -> Result<Socket
         request
             .headers_mut()
             .insert("Sec-WebSocket-Protocol", protocol.parse()?);
+        // Compression, as the rex CLI asks for it (permessage-deflate). Over
+        // TLS the layer would sit under the encryption, so wss goes without.
+        let stream: Box<dyn Io> = if url.scheme() == "ws" {
+            request
+                .headers_mut()
+                .insert("Sec-WebSocket-Extensions", crate::deflate::OFFER.parse()?);
+            Box::new(crate::deflate::Inflating::new(stream))
+        } else {
+            stream
+        };
         let (socket, response) = tokio_tungstenite::client_async_tls(request, stream).await?;
         ensure!(
             response
@@ -93,6 +101,8 @@ struct Pending {
     reply: flume::Sender<Result<Reply>>,
     deadline: Instant,
 }
+/// The events of a control connection, as Client::connect returns them.
+pub type Events = flume::Receiver<Value>;
 #[derive(Clone)]
 pub struct Client {
     requests: flume::Sender<Request>,

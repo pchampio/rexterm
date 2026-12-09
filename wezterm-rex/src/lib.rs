@@ -12,4 +12,4 @@ pub mod graphics;
 pub mod upload;
 pub mod forward;
 
-pub mod bridge;
+pub mod deflate;
