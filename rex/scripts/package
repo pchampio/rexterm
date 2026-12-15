@@ -19,7 +19,7 @@ cc -O2 -o "$bundle/runtime-rex/bin/rex-extract" "$rex/scripts/rex-extract.c"
 cp -- "$rex/config/wezterm-rex.lua" "$rex/config/wezterm-user.lua" "$bundle/config/"
 cp -- "$rex"/config/rex/*.lua "$rex"/config/rex/*.py "$rex/config/rex/compatibility.json" "$bundle/config/rex/"
 cp -- "$rex"/config/rex/program-icons/* "$bundle/config/rex/program-icons/"
-cp -- "$rex/scripts/install-rex-companion.py" "$bundle/scripts/"
+cp -- "$rex/scripts/fetch-rex-server" "$rex/scripts/install-rex-companion.py" "$bundle/scripts/"
 cp -- "$rex/README.md" "$bundle/README-REX.md"
 cp -- "$repo/LICENSE.md" "$bundle/WEZTERM-LICENSE.md"
 git -C "$repo" rev-parse HEAD > "$bundle/COMMIT" 2>/dev/null || true

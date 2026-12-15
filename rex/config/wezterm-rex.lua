@@ -13,6 +13,7 @@ else
   config=dofile(bundle_dir..'/rex/profile.lua').load(wezterm)
 end
 config.check_for_updates=false
+if config.quick_exit_hold_ms==nil then config.quick_exit_hold_ms=200 end
 config.serialize_lua_key_actions=true
 -- Start the ordinary local shell. Rex is attached explicitly from that shell.
 -- An endpoint is only set by the optional --attach / --ssh launcher modes.

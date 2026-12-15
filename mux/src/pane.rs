@@ -236,6 +236,10 @@ pub trait Pane: Downcast + Send + Sync {
     /// Returns render related dimensions
     fn get_dimensions(&self) -> RenderableDimensions;
 
+    /// Follow the centre of scrollback through a change in terminal width.
+    fn track_reading_position(&self, _top: StableRowIndex) {}
+    fn reading_row(&self) -> Option<StableRowIndex> { None }
+
     fn get_title(&self) -> String;
     fn get_progress(&self) -> Progress {
         Progress::None

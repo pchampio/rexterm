@@ -7,9 +7,7 @@ use anyhow::{anyhow, Context, Error};
 use config::keyassignment::SpawnTabDomain;
 use config::{configuration, ExitBehavior, GuiPosition};
 use domain::{Domain, DomainId, DomainState, SplitSource};
-use filedescriptor::{poll, pollfd, socketpair, AsRawSocketDescriptor, FileDescriptor, POLLIN};
-#[cfg(unix)]
-use libc::{c_int, SOL_SOCKET, SO_RCVBUF, SO_SNDBUF};
+use crossbeam::channel::{bounded, Receiver, Sender};
 use log::error;
 use metrics::histogram;
 use parking_lot::{
@@ -19,9 +17,6 @@ use percent_encoding::percent_decode_str;
 use portable_pty::{CommandBuilder, ExitStatus, PtySize};
 use std::collections::{HashMap, HashSet};
 use std::convert::TryInto;
-use std::io::{Read, Write};
-#[cfg(windows)]
-use std::os::raw::c_int;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::thread;
@@ -32,9 +27,6 @@ use thiserror::*;
 use wezterm_term::{
     Clipboard, ClipboardSelection, DownloadHandler, TerminalConfiguration, TerminalSize,
 };
-#[cfg(windows)]
-use windows_sys::Win32::Networking::WinSock::{SOL_SOCKET, SO_RCVBUF, SO_SNDBUF};
-
 pub mod activity;
 pub mod client;
 pub mod connui;
@@ -130,7 +122,11 @@ pub struct Mux {
     agent: Option<AgentProxy>,
 }
 
-const BUFSIZE: usize = 1024 * 1024;
+// Four buffers change owners between the PTY and parser. Capacity is
+// bounded even when the child is producing output faster than we can paint.
+const PTY_SLOTS: usize = 4;
+const PTY_BUFFER: usize = 64 * 1024;
+type PtyBatch = (Vec<u8>, usize);
 
 /// This function applies parsed actions to the pane and notifies any
 /// mux subscribers about the output event
@@ -154,101 +150,72 @@ fn send_actions_to_mux(pane: &Weak<dyn Pane>, dead: &Arc<AtomicBool>, actions: V
 
 /// This is the parsing loop for the given pane.
 /// It reads all data sent to `rx` (from pane PTY) and handles all terminal events for this pane.
-fn parse_buffered_data(pane: Weak<dyn Pane>, dead: &Arc<AtomicBool>, mut rx: FileDescriptor) {
-    let mut buf = vec![0; configuration().mux_output_parser_buffer_size];
+fn parse_buffered_data(
+    pane: Weak<dyn Pane>,
+    dead: &Arc<AtomicBool>,
+    rx: Receiver<PtyBatch>,
+    recycle: Sender<Vec<u8>>,
+) {
     let mut parser = termwiz::escape::parser::Parser::new();
     let mut actions = vec![];
     let mut hold = false;
     let mut action_size = 0;
-    let mut delay = Duration::from_millis(configuration().mux_output_parser_coalesce_delay_ms);
     let mut deadline = None;
+    let mut next = None;
 
-    loop {
-        match rx.read(&mut buf) {
-            Ok(size) if size == 0 => {
-                dead.store(true, Ordering::Relaxed);
-                break;
-            }
-            Err(_) => {
-                dead.store(true, Ordering::Relaxed);
-                break;
-            }
-            Ok(size) => {
-                parser.parse(&buf[0..size], |action| {
-                    let mut flush = false;
-                    match &action {
-                        Action::CSI(CSI::Mode(Mode::SetDecPrivateMode(DecPrivateMode::Code(
-                            DecPrivateModeCode::SynchronizedOutput,
-                        )))) => {
-                            // Synchronized output frame started:
-                            // => We hold off ~all actions that applies changes to the terminal.
-                            hold = true;
+    while let Some((buf, size)) = next.take().or_else(|| rx.recv().ok()) {
+        parser.parse_coalesced(&buf[0..size], |action| {
+            let mut flush = false;
+            match &action {
+                Action::CSI(CSI::Mode(Mode::SetDecPrivateMode(DecPrivateMode::Code(
+                    DecPrivateModeCode::SynchronizedOutput,
+                )))) => {
+                    // Synchronized output frame started:
+                    // => We hold off ~all actions that applies changes to the terminal.
+                    hold = true;
 
-                            // => We also flush prior actions
-                            flush = true;
-                        }
-                        Action::CSI(CSI::Mode(Mode::ResetDecPrivateMode(
-                            DecPrivateMode::Code(DecPrivateModeCode::SynchronizedOutput),
-                        ))) => {
-                            // Synchronized output frame ended:
-                            // => We flush out all pending actions to the terminal.
-                            hold = false;
-                            flush = true;
-                        }
-                        Action::CSI(CSI::Device(dev)) if matches!(**dev, Device::SoftReset) => {
-                            // Soft reset requested
-                            hold = false;
-                            flush = true;
-                        }
-                        _ => {}
-                    };
-                    action.append_to(&mut actions);
-
-                    if flush && !actions.is_empty() {
-                        send_actions_to_mux(&pane, &dead, std::mem::take(&mut actions));
-                        action_size = 0;
-                    }
-                });
-                action_size += size;
-                if !actions.is_empty() && !hold {
-                    // If we haven't accumulated too much data,
-                    // pause for a short while to increase the chances
-                    // that we coalesce a full "frame" from an unoptimized
-                    // TUI program
-                    if action_size < buf.len() {
-                        let poll_delay = match deadline {
-                            None => {
-                                deadline.replace(Instant::now() + delay);
-                                Some(delay)
-                            }
-                            Some(target) => target.checked_duration_since(Instant::now()),
-                        };
-                        if poll_delay.is_some() {
-                            let mut pfd = [pollfd {
-                                fd: rx.as_socket_descriptor(),
-                                events: POLLIN,
-                                revents: 0,
-                            }];
-                            if let Ok(1) = poll(&mut pfd, poll_delay) {
-                                // We can read now without blocking, so accumulate
-                                // more data into actions
-                                continue;
-                            }
-
-                            // Not readable in time: let the data we have flow into
-                            // the terminal model
-                        }
-                    }
-
-                    send_actions_to_mux(&pane, &dead, std::mem::take(&mut actions));
-                    deadline = None;
-                    action_size = 0;
+                    // => We also flush prior actions
+                    flush = true;
                 }
+                Action::CSI(CSI::Mode(Mode::ResetDecPrivateMode(
+                    DecPrivateMode::Code(DecPrivateModeCode::SynchronizedOutput),
+                ))) => {
+                    // Synchronized output frame ended:
+                    // => We flush out all pending actions to the terminal.
+                    hold = false;
+                    flush = true;
+                }
+                Action::CSI(CSI::Device(dev)) if matches!(**dev, Device::SoftReset) => {
+                    // Soft reset requested
+                    hold = false;
+                    flush = true;
+                }
+                _ => {}
+            };
+            action.append_to(&mut actions);
 
-                let config = configuration();
-                buf.resize(config.mux_output_parser_buffer_size, 0);
-                delay = Duration::from_millis(config.mux_output_parser_coalesce_delay_ms);
+            if flush && !actions.is_empty() {
+                send_actions_to_mux(&pane, dead, std::mem::take(&mut actions));
+                action_size = 0;
             }
+        });
+        let _ = recycle.send(buf);
+        action_size += size;
+        if !actions.is_empty() && !hold {
+            let config = configuration();
+            if action_size < config.mux_output_parser_buffer_size {
+                let delay = Duration::from_millis(config.mux_output_parser_coalesce_delay_ms);
+                let until = *deadline.get_or_insert_with(|| Instant::now() + delay);
+                if Instant::now() < until {
+                    next = rx.recv_deadline(until).ok();
+                    if next.is_some() {
+                        continue;
+                    }
+                }
+            }
+            send_actions_to_mux(&pane, dead, std::mem::take(&mut actions));
+            deadline = None;
+            action_size = 0;
         }
     }
 
@@ -261,36 +228,6 @@ fn parse_buffered_data(pane: Weak<dyn Pane>, dead: &Arc<AtomicBool>, mut rx: Fil
     }
 }
 
-fn set_socket_buffer(fd: &mut FileDescriptor, option: i32, size: usize) -> anyhow::Result<()> {
-    let size = size as c_int;
-    let socklen = std::mem::size_of_val(&size);
-    unsafe {
-        let res = libc::setsockopt(
-            fd.as_socket_descriptor(),
-            SOL_SOCKET,
-            option,
-            &size as *const c_int as *const _,
-            socklen as _,
-        );
-        if res == 0 {
-            Ok(())
-        } else {
-            Err(std::io::Error::last_os_error()).context("setsockopt")
-        }
-    }
-}
-
-fn allocate_socketpair() -> anyhow::Result<(FileDescriptor, FileDescriptor)> {
-    let (mut tx, mut rx) = socketpair().context("socketpair")?;
-    set_socket_buffer(&mut tx, SO_SNDBUF, BUFSIZE)
-        .context("SO_SNDBUF")
-        .ok();
-    set_socket_buffer(&mut rx, SO_RCVBUF, BUFSIZE)
-        .context("SO_RCVBUF")
-        .ok();
-    Ok((tx, rx))
-}
-
 /// This function is run in a separate thread; its purpose is to perform
 /// blocking reads from the pty (non-blocking reads are not portable to
 /// all platforms and pty/tty types), parse the escape sequences and
@@ -300,67 +237,64 @@ fn read_from_pane_pty(
     banner: Option<String>,
     mut reader: Box<dyn std::io::Read>,
 ) {
-    let mut buf = vec![0; BUFSIZE];
 
     // This is used to signal that an error occurred either in this thread,
     // or in the main mux thread.  If `true`, this thread will terminate.
     let dead = Arc::new(AtomicBool::new(false));
 
     let (pane_id, exit_behavior) = match pane.upgrade() {
-        Some(pane) => (pane.pane_id(), pane.exit_behavior()),
+        Some(pane) => {
+            // The child waiter knows its lifetime. Let it decide whether
+            // to hold a quick exit instead of closing on PTY EOF alone.
+            let defer_close = configuration().quick_exit_hold_ms.unwrap_or(0) > 0
+                && pane.downcast_ref::<localpane::LocalPane>().is_some();
+            (pane.pane_id(), if defer_close { Some(ExitBehavior::Hold) } else { pane.exit_behavior() })
+        }
         None => return,
     };
 
-    let (mut tx, rx) = match allocate_socketpair() {
-        Ok(pair) => pair,
-        Err(err) => {
-            log::error!("read_from_pane_pty: Unable to allocate a socketpair: {err:#}");
-            localpane::emit_output_for_pane(
-                pane_id,
-                &format!(
-                    "⚠️  wezterm: read_from_pane_pty: \
-                    Unable to allocate a socketpair: {err:#}"
-                ),
-            );
-            return;
-        }
-    };
-
-    // Spawn parser thread for this pane
-    std::thread::spawn({
+    let (tx, rx) = bounded(PTY_SLOTS);
+    let (recycle, free) = bounded(PTY_SLOTS);
+    for _ in 0..PTY_SLOTS {
+        recycle.send(vec![0; PTY_BUFFER]).unwrap();
+    }
+    let parser = std::thread::spawn({
         let dead = Arc::clone(&dead);
-        move || parse_buffered_data(pane, &dead, rx)
+        move || parse_buffered_data(pane, &dead, rx, recycle)
     });
 
     if let Some(banner) = banner {
-        tx.write_all(banner.as_bytes()).ok();
+        for part in banner.as_bytes().chunks(PTY_BUFFER) {
+            let Ok(mut buf) = free.recv() else { break };
+            buf[..part.len()].copy_from_slice(part);
+            if tx.send((buf, part.len())).is_err() { break; }
+        }
     }
 
-    // Loop until the pane or the main mux thread is dead.
-    // Read data from the pane pty and send it to the parser thread via tx/rx.
     while !dead.load(Ordering::Relaxed) {
-        match reader.read(&mut buf) {
-            Ok(size) if size == 0 => {
-                log::trace!("read_pty EOF: pane_id {}", pane_id);
-                break;
+        let Ok(mut buf) = free.recv() else { break };
+        let result = loop {
+            match reader.read(&mut buf) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                result => break result,
             }
+        };
+        match result {
+            Ok(0) => break,
             Err(err) => {
                 error!("read_pty failed: pane {} {:?}", pane_id, err);
                 break;
             }
             Ok(size) => {
                 histogram!("read_from_pane_pty.bytes.rate").record(size as f64);
-                log::trace!("read_pty pane {pane_id} read {size} bytes");
-                // Send received data to this pane parser thread.
-                if let Err(err) = tx.write_all(&buf[..size]) {
-                    error!(
-                        "read_pty failed to write to parser for pane {}: {:?}",
-                        pane_id, err
-                    );
-                    break;
-                }
+                if tx.send((buf, size)).is_err() { break; }
             }
         }
+    }
+    // Drain every submitted byte before a short-lived child's pane goes away.
+    drop(tx);
+    if parser.join().is_err() {
+        error!("PTY parser panicked for pane {pane_id}");
     }
 
     match exit_behavior.unwrap_or_else(|| configuration().exit_behavior) {

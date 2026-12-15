@@ -40,7 +40,7 @@ const PROC_INFO_CACHE_TTL: Duration = Duration::from_millis(300);
 #[derive(Debug)]
 enum ProcessState {
     Running {
-        child_waiter: Receiver<IoResult<ExitStatus>>,
+        child_waiter: Receiver<(IoResult<ExitStatus>, Duration)>,
         pid: Option<u32>,
         signaller: Box<dyn ChildKiller + Sync>,
         // Whether we've explicitly killed the child
@@ -243,6 +243,12 @@ impl Pane for LocalPane {
         crate::pane::impl_get_logical_lines_via_get_lines(self, lines)
     }
 
+    fn track_reading_position(&self, top: StableRowIndex) {
+        self.terminal.lock().screen_mut().track_reading_position(top);
+    }
+    fn reading_row(&self) -> Option<StableRowIndex> {
+        self.terminal.lock().screen().reading_row()
+    }
     fn get_dimensions(&self) -> RenderableDimensions {
         let mut dims = terminal_get_dimensions(&mut self.terminal.lock());
         if self.tmux_status.lock().is_some() {
@@ -315,12 +321,12 @@ impl Pane for LocalPane {
                 ..
             } => {
                 let status = match child_waiter.try_recv() {
-                    Ok(Ok(s)) => Some(s),
+                    Ok((Ok(s), elapsed)) => Some((s, elapsed)),
                     Err(TryRecvError::Empty) => None,
-                    _ => Some(ExitStatus::with_exit_code(1)),
+                    _ => Some((ExitStatus::with_exit_code(1), Duration::ZERO)),
                 };
 
-                if let Some(status) = status {
+                if let Some((status, elapsed)) = status {
                     self.terminal.lock().program_status_process_exited();
                     let success = match status.success() {
                         true => true,
@@ -329,12 +335,12 @@ impl Pane for LocalPane {
                             .contains(&status.exit_code()),
                     };
 
-                    match (
-                        self.exit_behavior()
-                            .unwrap_or_else(|| configuration().exit_behavior),
-                        success,
-                        killed,
-                    ) {
+                    let config = configuration();
+                    let quick = !*killed && elapsed < Duration::from_millis(config.quick_exit_hold_ms.unwrap_or(0));
+                    let behavior = if quick { ExitBehavior::Hold } else {
+                        self.exit_behavior().unwrap_or(config.exit_behavior)
+                    };
+                    match (behavior, success, killed) {
                         (ExitBehavior::Close, _, _) => *proc = ProcessState::Dead,
                         (ExitBehavior::CloseOnCleanExit, false, _) => {
                             brief = format!("⚠️  Process {cmd} didn't exit cleanly");
@@ -345,7 +351,11 @@ impl Pane for LocalPane {
                         }
                         (ExitBehavior::CloseOnCleanExit, ..) => *proc = ProcessState::Dead,
                         (ExitBehavior::Hold, success, false) => {
-                            trailer = format!("{EXIT_BEHAVIOR}=\"Hold\"");
+                            trailer = if quick {
+                                format!("Exited after {} ms. Close this pane when ready.", elapsed.as_millis())
+                            } else {
+                                format!("{EXIT_BEHAVIOR}=\"Hold\"")
+                            };
 
                             if success {
                                 brief = format!("👍 Process {cmd} completed.");
@@ -494,7 +504,7 @@ impl Pane for LocalPane {
     }
 
     fn reader(&self) -> anyhow::Result<Option<Box<dyn std::io::Read + Send>>> {
-        Ok(Some(self.pty.lock().try_clone_reader()?))
+        Ok(Some(self.pty.lock().try_clone_gathering_reader()?))
     }
 
     fn send_paste(&self, text: &str) -> Result<(), Error> {
@@ -1088,7 +1098,7 @@ impl AlertHandler for LocalPaneNotifHandler {
 fn split_child(
     mut process: Box<dyn Child>,
 ) -> (
-    Receiver<IoResult<ExitStatus>>,
+    Receiver<(IoResult<ExitStatus>, Duration)>,
     Box<dyn ChildKiller + Sync>,
     Option<u32>,
 ) {
@@ -1097,9 +1107,10 @@ fn split_child(
 
     let (tx, rx) = bounded(1);
 
+    let started = Instant::now();
     std::thread::spawn(move || {
         let status = process.wait();
-        tx.try_send(status).ok();
+        tx.try_send((status, started.elapsed())).ok();
         promise::spawn::spawn_into_main_thread(async move {
             let mux = Mux::get();
             mux.prune_dead_windows();

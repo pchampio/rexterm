@@ -65,7 +65,10 @@ function M.apply(config, wezterm, module_dir)
   -- The Rex host resolves its own shell; use the normal interactive startup
   -- files once, and advertise the same terminal capabilities as WezTerm.
   config.rex_default_prog={'/bin/sh','-c','exec "${SHELL:-/bin/sh}" -l -i'}
-  config.rex_environment={WEZTERM_REX='1',TERM='xterm-256color',COLORTERM='truecolor',TERM_PROGRAM='WezTerm'}
+  local env={WEZTERM_REX='1',TERM='xterm-256color',COLORTERM='truecolor',TERM_PROGRAM='WezTerm'}
+  local mode=os.getenv('REX_IMAGE_MODE')
+  if mode=='on-demand' or mode=='off' then env.REX_IMAGE_MODE=mode end
+  config.rex_environment=env
   config.copy_mode_selection_background='#d9d3bc'
   -- Rows that hold a command, while Ctrl-j/k (or Shift-J/K) walks the commands:
   -- Solarized base3 hue (45 degrees), a little lighter than the page (#fbf3db).
@@ -323,10 +326,11 @@ function M.apply(config, wezterm, module_dir)
     end)})
   end)
   local switch_session=callback(function(w,p)
-    if not context(p) then status.message(wezterm,w,'Run tm or rex-attach in this shell to attach a session');return end
+    local current=context(p)
+    if not current then status.message(wezterm,w,'Run tm or rex-attach in this shell to attach a session');return end
     local choices={}
     for _,s in ipairs(call(p,'wezterm.sessions').sessions) do
-      if s.session_id~=context(p).session_id and not (s.label or ''):find('ppt') and not (s.label or ''):find('scc') then choices[#choices+1]={id=s.session_id,label=s.label or s.session_id} end
+      if s.session_id~=current.session_id and not (s.label or ''):find('ppt') and not (s.label or ''):find('scc') then choices[#choices+1]={id=s.session_id,label=s.label or s.session_id} end
     end
     selector.open(wezterm,w,p,{title='Switch session / type a new name',choices=choices,query=true,width=.3,height=.3},function(id)
       if not id or id=='' then return end
@@ -445,23 +449,75 @@ function M.apply(config, wezterm, module_dir)
       call(p,'session.new_split',{anchor_id=c.block_id,direction='horizontal',side='after',ratio=.5,
         layout=shell_layout(args,cwd(p),'Editor'),focus=true})
   end
-  local function open_selection(current)
-    return callback(function(w,p)
-      local text=w:get_selection_text_for_pane(p);if not text or text=='' then return end
-      open_path(w,p,text,current)
+  -- Some agents print a path without an OSC 8 hyperlink. Only match a
+  -- complete file token, so a web URL ending in .png stays a web URL.
+  local image_types={'png','jpg','jpeg','gif','webp','bmp','tif','tiff','ico'}
+  local rules=config.hyperlink_rules or wezterm.default_hyperlink_rules()
+  rules[#rules+1]={
+    regex=[=[(?i)(?:^|[\s("'<>\[])([^\s"'<>:?#()\[\]]+\.(?:]=]
+      ..table.concat(image_types,'|')..[=[))(?=$|[\s"'<>),;!?\]]|\.(?:\s|$))]=],
+    format='rex-image:$1',highlight=1,
+  }
+  config.hyperlink_rules=rules
+
+  local function preview_image(w,p,path)
+    local ext=path:lower():match('%.(%w+)$')
+    local image=false
+    for _,suffix in ipairs(image_types) do if ext==suffix then image=true;break end end
+    if not image then return false end
+    local ok,err=pcall(function()
+      local args={wezterm.executable_dir..'/wezterm','imgcat','--preview'}
+      local env={WEZTERM_PREVIEW_POPUP='1'}
+      if context(p) then
+        -- The server resolves relative paths against the foreground process.
+        -- Send only a single-use ticket to imgcat, never the bytes via Lua.
+        env.WEZTERM_REX_IMAGE=wezterm.json_encode(call(p,'wezterm.image_preview',{path=path}))
+      else
+        if path:sub(1,2)=='~/' then path=wezterm.home_dir..path:sub(2) end
+        if path:sub(1,1)~='/' then path=(cwd(p) or '.')..'/'..path end
+        args[#args+1]='--';args[#args+1]=path
+      end
+      p:spawn_popup{domain={DomainName='local'},args=args,set_environment_variables=env,
+        cwd=wezterm.home_dir,width=.9,height=.9}
     end)
+    if not ok then status.message(wezterm,w,'Cannot preview image: '..tostring(err)) end
+    return true
   end
   -- Links of a Rex pane to a file (Codex: file_opener "vscode" makes
   -- vscode://file/PATH:LINE; file:// URLs) are files of the Rex host: they
-  -- open in its editor, not on this desktop. Other links open as usual.
+  -- open in its editor unless they are images. Other links open as usual.
   local function file_link(uri)
-    local path=uri:match('^vscode%-insiders://file(/.*)$') or uri:match('^vscode://file(/.*)$')
+    local line=uri:match('#L(%d+)')
+    uri=uri:gsub('[?#].*$','')
+    local path=uri:match('^file://[^/]*(/.*)$') or uri:match('^file:(/[^/].*)$')
+      or uri:match('^vscode%-insiders://file(/.*)$') or uri:match('^vscode://file(/.*)$')
       or uri:match('^cursor://file(/.*)$') or uri:match('^windsurf://file(/.*)$')
-    if path then return (path:gsub('%%(%x%x)',function(v)return string.char(tonumber(v,16))end)) end
-    if uri:match('^file://') then
-      local file,line=uri:match('^(.-)#L(%d+)')
-      return file and file..':'..line or uri
+    if not path then return end
+    path=path:gsub('%%(%x%x)',function(v)return string.char(tonumber(v,16))end)
+    return line and path..':'..line or path
+  end
+  local function preview_target(w,p,target)
+    local path=file_link(target) or target:match('^rex%-image:(.+)$')
+    if not path then
+      if target:match('^%a[%w+.-]*://') then return false end
+      path=target:gsub('#L%d+$','')
     end
+    path=path:gsub(':%d+:%d+$',''):gsub(':%d+$','')
+    return preview_image(w,p,path)
+  end
+  local function open_selection(current)
+    return callback(function(w,p)
+      local text=w:get_selection_text_for_pane(p);if not text or text=='' then return end
+      -- OSC 8 labels such as "Viewed image" can hide the actual filename.
+      -- Resolve those before either editor path can send keys to a pane.
+      local escapes=w:get_selection_escapes_for_pane(p) or ''
+      local link=escapes:match('\27]8;[^;\27\7]*;([^\27\7]+)')
+      if link and preview_target(w,p,link) then return end
+      local target=text:match('^%s*(.-)%s*$')
+      target=target:match([[^"(.*)"$]]) or target:match([[^'(.*)'$]]) or target
+      if preview_target(w,p,target) then return end
+      open_path(w,p,text,current)
+    end)
   end
   -- A web URL of the Rex host (http://localhost:8000/, or the host's own
   -- name) is not reachable from this desktop: Rex forwards a port of this
@@ -485,8 +541,10 @@ function M.apply(config, wezterm, module_dir)
   end
   wezterm.on('open-uri',function(w,p,uri)
     if forward_url(w,p,uri) then return false end
+    if preview_target(w,p,uri) then return false end
     local path=file_link(uri)
-    if not path or not context(p) then return end
+    if not path then return end
+    if not context(p) then return end
     local ok,error=pcall(open_path,w,p,path,false)
     if not ok then status.message(wezterm,w,'Cannot open '..path..': '..tostring(error)) end
     return false
@@ -927,13 +985,20 @@ function M.apply(config, wezterm, module_dir)
   -- rex-download FILE... in a Rex shell: the files come to this machine's
   -- /tmp (the shell sets WEZTERM_DOWNLOAD to {"paths":[...]}).
   wezterm.on('user-var-changed',function(w,p,name,value)
+    if name=='WEZTERM_IMAGE_SAVED' and not context(p) and p:is_popup_visible() then
+      if value:match('^/tmp/[^/]+$') then
+        status.download_started(wezterm,w)
+        status.downloaded(wezterm,w,{value})
+      end
+      return
+    end
     if name~='WEZTERM_DOWNLOAD' or not context(p) or (value or '')=='' then return end
     local ok,request=pcall(wezterm.json_parse,value)
     if not ok or type(request)~='table' or type(request.paths)~='table' then return end
-    status.message(wezterm,w,'Downloading '..#request.paths..' file(s)…')
+    status.download_started(wezterm,w)
     local done,result=pcall(call,p,'wezterm.download',{paths=request.paths})
     if not done then status.message(wezterm,w,'Download failed: '..tostring(result));return end
-    status.message(wezterm,w,'Downloaded to '..table.concat(result.paths,' '))
+    status.downloaded(wezterm,w,result.paths)
   end)
   -- Ctrl-click opens the link under the mouse (a URL of the text or a
   -- hyperlink), also in a program that takes the mouse (Codex): the press
@@ -948,12 +1013,12 @@ function M.apply(config, wezterm, module_dir)
   end
   -- Ctrl-Shift-x: the URLs of the screen get labels, and so do the
   -- hyperlinks (Codex shows a name and keeps the URL in the link). A label
-  -- opens its URL (a file link of a Rex pane opens in the editor of the host).
+  -- opens its URL through open-uri, including the image popup.
   for i=#config.keys,1,-1 do
     local b=config.keys[i]
     if (b.key=='x' or b.key=='X') and (b.mods=='CTRL|SHIFT' or b.mods=='SHIFT|CTRL') then table.remove(config.keys,i) end
   end
-  table.insert(config.keys,{key='x',mods='CTRL|SHIFT',action=act.QuickSelectArgs{label='open url',hyperlinks=true,
+  table.insert(config.keys,{key='x',mods='CTRL|SHIFT',action=act.QuickSelectArgs{label='open url',hyperlinks=true,disable_paste=true,
     patterns={[=[https?://[^\s<>"'`()\[\]{}\\]*[^\s<>"'`()\[\]{}\\.,;:!?]]=]},
     action=callback(function(w,p)
       local url=(w:get_selection_text_for_pane(p) or ''):gsub('[.,;:!?]+$','')

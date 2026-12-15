@@ -9,6 +9,7 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::io::AsyncReadExt;
 use tokio_tungstenite::tungstenite::Message;
 
+pub const DOWNLOAD_DIR: &str = "/tmp";
 pub const PROTOCOL: &str = "rex.data.bytes.v1";
 pub const MIN_API_REVISION: u32 = 11;
 const CHUNK: usize = 64 * 1024;
@@ -136,51 +137,132 @@ pub async fn send(endpoint: &str, ticket: &str, file: &File, size: u64) -> Resul
     }
 }
 
-/// Downloads a file of the terminal's machine (`download_begin`) into `dir`,
-/// under its own name (with -1, -2... when that name is taken). Returns where
-/// it was written. The stream carries the bytes, then an empty message or a
-/// close with 1000.
-pub async fn download(client: &transport::Client, endpoint: &str, session: &str, block: &str,
-    path: &str, dir: &std::path::Path) -> Result<PathBuf> {
-    let reply = client.call("com.superlogical.terminal.download_begin", serde_json::json!({
-        "session_id": session, "block_id": block,
-        "args": {"ref": format!("download:{}", new_uuid()?), "path": path},
-    })).await?;
-    let ticket = reply["ticket"].as_str().context("download ticket")?;
-    let name = reply["name"].as_str().filter(|n| !n.is_empty() && !n.contains('/')).unwrap_or("download").to_owned();
-    let mut target = dir.join(&name);
-    let (stem, extension) = match name.rsplit_once('.') {
-        Some((stem, extension)) if !stem.is_empty() => (stem.to_owned(), format!(".{extension}")),
-        _ => (name.clone(), String::new()),
-    };
-    let mut n = 1;
-    while target.exists() {
-        target = dir.join(format!("{stem}-{n}{extension}"));
-        n += 1;
+/// A one-use Rex data channel. The attached GUI requests it, but a local
+/// imgcat popup can consume it without attaching a second client.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct Download {
+    endpoint: String,
+    ticket: String,
+    #[serde(default)]
+    size: u64,
+    pub name: String,
+}
+
+impl Download {
+    pub async fn begin(
+        client: &transport::Client,
+        endpoint: &str,
+        session: &str,
+        block: &str,
+        path: &str,
+    ) -> Result<Self> {
+        let reply = client
+            .call(
+                "com.superlogical.terminal.download_begin",
+                serde_json::json!({
+                    "session_id": session, "block_id": block,
+                    "args": {"ref": format!("download:{}", new_uuid()?), "path": path},
+                }),
+            )
+            .await?;
+        Ok(Self {
+            endpoint: endpoint.to_owned(),
+            ticket: reply["ticket"]
+                .as_str()
+                .context("download ticket")?
+                .to_owned(),
+            size: reply["size"].as_u64().unwrap_or_default(),
+            name: reply["name"].as_str().unwrap_or("download").to_owned(),
+        })
     }
-    let mut socket = transport::socket(endpoint, "/api/data", PROTOCOL).await?;
-    wire::handshake(&mut socket, ticket).await?;
-    let mut file = tokio::fs::File::create(&target).await
-        .with_context(|| format!("{} can't be written", target.display()))?;
-    let result: Result<()> = async {
+
+    pub async fn receive(
+        &self,
+        mut out: impl tokio::io::AsyncWrite + Unpin,
+        mut remaining: usize,
+        mut progress: impl FnMut(u64, u64),
+    ) -> Result<()> {
         use tokio::io::AsyncWriteExt;
+        let mut received = 0;
+        progress(received, self.size);
+        let mut socket = transport::socket(&self.endpoint, "/api/data", PROTOCOL).await?;
+        wire::handshake(&mut socket, &self.ticket).await?;
         loop {
             match socket.next().await {
                 Some(Ok(Message::Binary(bytes))) if bytes.is_empty() => break,
-                Some(Ok(Message::Binary(bytes))) => file.write_all(&bytes).await?,
-                Some(Ok(Message::Close(frame))) => match frame {
-                    Some(f) if u16::from(f.code) != 1000 => bail!("Rex stopped the download: {} ({})", f.reason, u16::from(f.code)),
-                    _ => break,
-                },
+                Some(Ok(Message::Binary(bytes))) => {
+                    remaining = remaining
+                        .checked_sub(bytes.len())
+                        .context("image exceeds preview size limit")?;
+                    out.write_all(&bytes).await?;
+                    received += bytes.len() as u64;
+                    progress(received, self.size);
+                }
+                Some(Ok(Message::Close(Some(frame)))) if u16::from(frame.code) == 1000 => break,
+                Some(Ok(Message::Close(Some(frame)))) => bail!(
+                    "Rex stopped the download: {} ({})",
+                    frame.reason,
+                    u16::from(frame.code)
+                ),
+                Some(Ok(Message::Close(None))) | None => {
+                    bail!("The download connection ended early")
+                }
                 Some(Ok(_)) => {}
                 Some(Err(error)) => return Err(error.into()),
-                None => break,
             }
         }
-        file.flush().await?;
+        out.flush().await?;
         Ok(())
-    }.await;
-    if let Err(error) = result {
+    }
+}
+
+/// Reserve the same collision-free destination for rex-download and Ctrl+S.
+/// Create exclusively so even a dangling symlink in /tmp cannot be followed.
+pub fn create_download(dir: &std::path::Path, name: &str) -> Result<(PathBuf, std::fs::File)> {
+    let name = match name {
+        "" | "." | ".." => "download",
+        n if n.contains('/') => "download",
+        n => n,
+    };
+    let (stem, extension) = match name.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() => (stem, format!(".{extension}")),
+        _ => (name, String::new()),
+    };
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut target = dir.join(name);
+    let mut n = 1;
+    loop {
+        match options.open(&target) {
+            Ok(file) => return Ok((target, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                target = dir.join(format!("{stem}-{n}{extension}"));
+                n += 1;
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("{} can't be written", target.display()));
+            }
+        }
+    }
+}
+
+pub async fn download(
+    client: &transport::Client,
+    endpoint: &str,
+    session: &str,
+    block: &str,
+    path: &str,
+    dir: &std::path::Path,
+    progress: impl FnMut(u64, u64),
+) -> Result<PathBuf> {
+    let download = Download::begin(client, endpoint, session, block, path).await?;
+    let (target, file) = create_download(dir, &download.name)?;
+    if let Err(error) = download
+        .receive(tokio::fs::File::from_std(file), usize::MAX, progress)
+        .await
+    {
         tokio::fs::remove_file(&target).await.ok();
         return Err(error);
     }
@@ -203,6 +285,29 @@ mod tests {
                 .all(|c| c == '-' || c.is_ascii_digit() || ('a'..='f').contains(&c))
         );
         assert_ne!(id, new_uuid().unwrap());
+    }
+
+    #[test]
+    fn download_destinations_are_new_files_inside_the_chosen_directory() {
+        let dir = std::env::temp_dir().join(new_uuid().unwrap());
+        std::fs::create_dir(&dir).unwrap();
+        let original = dir.join("a b.jpg");
+        std::fs::write(&original, b"first").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("missing"), dir.join("a b-1.jpg")).unwrap();
+        let (path, file) = create_download(&dir, "a b.jpg").unwrap();
+        drop(file);
+        assert_eq!(
+            path,
+            dir.join(if cfg!(unix) { "a b-2.jpg" } else { "a b-1.jpg" })
+        );
+        assert_eq!(std::fs::read(original).unwrap(), b"first");
+        assert!(!dir.join("missing").exists());
+        assert_eq!(
+            create_download(&dir, "../escape").unwrap().0,
+            dir.join("download")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

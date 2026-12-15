@@ -259,6 +259,11 @@ pub struct Config {
     #[dynamic(default)]
     pub exit_behavior: ExitBehavior,
 
+    /// Keep a local program that exited before this threshold visible.
+    /// Zero disables the quick-exit guard.
+    #[dynamic(default)]
+    pub quick_exit_hold_ms: Option<u64>,
+
     #[dynamic(default)]
     pub exit_behavior_messaging: ExitBehaviorMessaging,
 

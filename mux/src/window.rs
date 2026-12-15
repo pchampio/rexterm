@@ -1,7 +1,8 @@
 use crate::pane::CloseReason;
 use crate::{Mux, MuxNotification, Tab, TabId};
 use config::GuiPosition;
-use std::sync::Arc;
+use std::sync::{Arc, Weak, atomic::{AtomicI32, Ordering}};
+use parking_lot::Mutex;
 
 static WIN_ID: ::std::sync::atomic::AtomicUsize = ::std::sync::atomic::AtomicUsize::new(0);
 pub type WindowId = usize;
@@ -14,6 +15,9 @@ pub struct Window {
     workspace: String,
     title: String,
     initial_position: Option<GuiPosition>,
+    // Each download task owns its counter. Dropping it also clears the
+    // indicator on failure, cancellation, or a switch away from its pane.
+    downloads: Mutex<Vec<Weak<AtomicI32>>>,
 }
 
 impl Window {
@@ -27,6 +31,35 @@ impl Window {
             title: String::new(),
             workspace: workspace.unwrap_or_else(|| Mux::get().active_workspace()),
             initial_position,
+            downloads: Mutex::default(),
+        }
+    }
+
+    pub fn track_download(&self, progress: &Arc<AtomicI32>) {
+        self.downloads.lock().push(Arc::downgrade(progress));
+    }
+
+    /// The mean percentage of live batches, or -1 while the size is unknown.
+    pub fn download_progress(&self) -> Option<i32> {
+        let mut downloads = self.downloads.lock();
+        let mut total = 0;
+        let mut unknown = false;
+        downloads.retain(|entry| {
+            if let Some(counter) = entry.upgrade() {
+                let value = counter.load(Ordering::Relaxed);
+                unknown |= value < 0;
+                total += value;
+                true
+            } else {
+                false
+            }
+        });
+        if downloads.is_empty() {
+            None
+        } else if unknown {
+            Some(-1)
+        } else {
+            Some(total / downloads.len() as i32)
         }
     }
 

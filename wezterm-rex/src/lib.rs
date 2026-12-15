@@ -13,3 +13,4 @@ pub mod upload;
 pub mod forward;
 
 pub mod deflate;
+mod stream;

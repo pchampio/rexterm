@@ -104,6 +104,35 @@ impl Parser {
         (events, None)
     }
 
+    /// For consumers that already combine consecutive Print actions.
+    /// Printable ASCII cannot change the VT state while in Ground. Control
+    /// strings and partial UTF-8 sequences always go through the state machine.
+    pub fn parse_coalesced<F: FnMut(Action)>(&mut self, mut bytes: &[u8], mut callback: F) {
+        #[cfg(feature = "tmux_cc")]
+        if self.state.borrow().tmux_state.is_some() {
+            return self.parse(bytes, callback);
+        }
+        let mut perform = Performer {
+            callback: &mut callback,
+            state: &mut self.state.borrow_mut(),
+        };
+        while let Some(&first) = bytes.first() {
+            if self.state_machine.is_ground() && (0x20..=0x7e).contains(&first) {
+                let n = bytes.iter().position(|b| !(0x20..=0x7e).contains(b)).unwrap_or(bytes.len());
+                if n == 1 {
+                    (perform.callback)(Action::Print(first as char));
+                } else {
+                    let text = core::str::from_utf8(&bytes[..n]).expect("printable ASCII");
+                    (perform.callback)(Action::PrintString(String::from(text)));
+                }
+                bytes = &bytes[n..];
+            } else {
+                self.state_machine.parse_byte(first, &mut perform);
+                bytes = &bytes[1..];
+            }
+        }
+    }
+
     pub fn parse<F: FnMut(Action)>(&mut self, bytes: &[u8], mut callback: F) {
         #[cfg(feature = "tmux_cc")]
         let is_tmux_mode: bool = self.state.borrow().tmux_state.is_some();
@@ -362,6 +391,23 @@ impl<'a, F: FnMut(Action)> VTActor for Performer<'a, F> {
 #[cfg(all(test, feature = "std"))]
 mod test {
     use super::*;
+    #[test]
+    fn coalesced_text_preserves_actions_across_all_splits() {
+        let bytes = "abc界xy\u{301}\r\n\u{1b}[?2026hHELLO\u{1b}[?2026l\u{1b}]2;title\u{7}end\u{1b}_test\u{1b}\\ZZ".as_bytes();
+        let expected = Parser::new().parse_as_vec(bytes);
+        for split in 0..=bytes.len() {
+            let mut parser = Parser::new();
+            let mut actual = Vec::new();
+            for chunk in [&bytes[..split], &bytes[split..]] {
+                parser.parse_coalesced(chunk, |a| match a {
+                    Action::PrintString(s) => actual.extend(s.chars().map(Action::Print)),
+                    other => actual.push(other),
+                });
+            }
+            assert_eq!(actual, expected, "split at {split}");
+        }
+    }
+
     #[test]
     fn rex_bridge_packet_streaming_and_bound() {
         let packet=b"\x1bP+r{\"type\":\"hello\"}\x1b\\";

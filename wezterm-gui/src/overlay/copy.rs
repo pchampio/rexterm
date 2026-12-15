@@ -354,6 +354,16 @@ impl CopyOverlay {
         render.dirty_results.add(search_row);
     }
 
+    pub fn recenter_after_resize(&self, old_top: isize, old_rows: usize, top: isize, dims: RenderableDimensions) {
+        let mut r = self.render.lock();
+        r.viewport_request.fetch_add(1, Ordering::Relaxed);
+        let delta = r.cursor.y - (old_top + (old_rows / 2) as isize);
+        r.cursor.y = (top + (dims.viewport_rows / 2) as isize + delta)
+            .clamp(top, top + dims.viewport_rows.max(1) as isize - 1);
+        r.cursor.x = r.cursor.x.min(dims.cols.saturating_sub(1));
+        r.viewport = Some(top);
+    }
+
     pub fn viewport_changed(&self, viewport: Option<StableRowIndex>) {
         let mut render = self.render.lock();
         if render.viewport != viewport {
@@ -481,9 +491,24 @@ impl CopyRenderable {
         bottom
     }
 
-    fn check_for_resize(&mut self) {
+    fn refresh_for_paint(&mut self) {
         let dims = self.delegate.get_dimensions();
         if dims.cols == self.width && dims.viewport_rows == self.height {
+            let seqno = self.delegate.get_current_seqno();
+            if seqno > self.last_result_seqno {
+                // A bell, program status or OSC notification advances the
+                // parser too. It must not clear a visual selection, repeat a
+                // completed search, or scroll back to the first match.
+                let last = self.last_result_seqno;
+                self.last_result_seqno = seqno;
+                if self.get_pattern().is_empty() { return; }
+                let screen = dims.physical_top..dims.physical_top + dims.viewport_rows as isize;
+                if self.delegate.get_changed_since(screen, last).is_empty() { return; }
+                if !self.editing_search && self.searching.is_none() {
+                    self.activate_search_results = false;
+                }
+                self.update_search();
+            }
             return;
         }
 
@@ -494,7 +519,7 @@ impl CopyRenderable {
         // query, but never paint an old-width range while the new search runs.
         self.reflow_result_pos = self.result_pos.or(self.reflow_result_pos);
         self.clear_selection();
-        self.activate_search_results = true;
+        self.activate_search_results = self.editing_search || self.reflow_result_pos.is_some();
         self.update_search();
     }
 
@@ -648,7 +673,7 @@ impl CopyRenderable {
             self.results.clear();
             self.by_line.clear();
             self.result_pos.take();
-            if results.is_empty() {
+            if results.is_empty() && self.activate_search_results {
                 self.clear_selection();
             }
         }
@@ -1755,6 +1780,7 @@ impl CopyRenderable {
 }
 
 impl Pane for CopyOverlay {
+    fn reading_row(&self) -> Option<StableRowIndex> { self.delegate.reading_row() }
     fn copy_mode_scroll_position(&self) -> Option<(isize, usize)> {
         let render=self.render.lock();
         let dims=self.delegate.get_dimensions();
@@ -2142,10 +2168,7 @@ impl Pane for CopyOverlay {
         // calling into its own with_lines_mut to avoid a runtime
         // lock erro!
         let mut renderer = self.render.lock();
-        if self.delegate.get_current_seqno() > renderer.last_result_seqno {
-            renderer.update_search();
-        }
-        renderer.check_for_resize();
+        renderer.refresh_for_paint();
         let dims = self.get_dimensions();
         let search_row = renderer.compute_search_row();
 
@@ -2251,11 +2274,7 @@ impl Pane for CopyOverlay {
 
     fn get_lines(&self, lines: Range<StableRowIndex>) -> (StableRowIndex, Vec<Line>) {
         let mut renderer = self.render.lock();
-        if self.delegate.get_current_seqno() > renderer.last_result_seqno {
-            renderer.update_search();
-        }
-
-        renderer.check_for_resize();
+        renderer.refresh_for_paint();
         let dims = self.get_dimensions();
 
         let (top, mut lines) = self.delegate.get_lines(lines);

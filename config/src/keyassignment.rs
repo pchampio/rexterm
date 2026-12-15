@@ -455,6 +455,9 @@ pub struct QuickSelectArguments {
     /// Skip triggering `action` after paste is performed (capital selection)
     #[dynamic(default)]
     pub skip_action_on_paste: bool,
+    /// Keep the configured action even when Shift is held on the final label.
+    #[dynamic(default)]
+    pub disable_paste: bool,
     /// Label to use in place of "copy" when `action` is set
     #[dynamic(default)]
     pub label: String,

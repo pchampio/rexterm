@@ -224,7 +224,16 @@ impl Terminal {
     fn advance_mirrored_bytes(&mut self, bytes: &[u8]) {
         use wezterm_escape_parser::{Action,csi::{CSI,Mode,DecPrivateMode,DecPrivateModeCode,Device}};
         let mut parsed=vec![];
-        self.parser.parse(bytes,|action|action.append_to(&mut parsed));
+        let mut sync_mode = false;
+        self.parser.parse_coalesced(bytes, |action| {
+            sync_mode |= matches!(&action,
+                Action::CSI(CSI::Mode(Mode::SetDecPrivateMode(DecPrivateMode::Code(DecPrivateModeCode::SynchronizedOutput)))));
+            action.append_to(&mut parsed);
+        });
+        if !sync_mode && self.mirrored_hold.is_none() {
+            if !parsed.is_empty() { self.perform_actions(parsed); }
+            return;
+        }
         for action in parsed {
             match &action {
                 Action::CSI(CSI::Mode(Mode::SetDecPrivateMode(DecPrivateMode::Code(DecPrivateModeCode::SynchronizedOutput))))=>{

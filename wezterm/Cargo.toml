@@ -35,10 +35,12 @@ tempfile.workspace = true
 termwiz-funcs.workspace = true
 termwiz.workspace = true
 textwrap.workspace  =true
+tokio.workspace = true
 umask.workspace = true
 url.workspace = true
 wezterm-client.workspace = true
 wezterm-gui-subcommands.workspace = true
+wezterm-rex = { path = "../wezterm-rex" }
 wezterm-term.workspace = true
 
 [target."cfg(unix)".dependencies]

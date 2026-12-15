@@ -123,6 +123,13 @@ impl UserData for GuiWin {
             })));
             Ok(())
         });
+        methods.add_method("download_progress", |_, this, _: ()| {
+            Ok(Mux::get().get_window(this.mux_window_id).and_then(|w| w.download_progress()))
+        });
+        methods.add_method("show_in_folder", |_, _, paths: Vec<String>| {
+            std::thread::spawn(move || show_in_folder(&paths));
+            Ok(())
+        });
         // The cell of the last right-status click, counted from the status's
         // right end (0 is the last cell), or nil.
         methods.add_method("right_status_click", |_, this, _: ()| {
@@ -411,4 +418,30 @@ impl UserData for GuiWin {
             },
         );
     }
+}
+
+/// Reveal saved files on the GUI machine. Never send a file to its default
+/// application, even if the desktop has no file selection service.
+fn show_in_folder(paths: &[String]) {
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
+    let files: Vec<_> = paths.iter().map(Path::new).filter(|p| p.is_absolute()).collect();
+    let Some(parent) = files.first().and_then(|p| p.parent()) else { return };
+    let cosmic = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default()
+        .split(':').any(|name| name.eq_ignore_ascii_case("cosmic"));
+    // COSMIC Files accepts a file path directly and selects it in its parent.
+    if cosmic && Command::new("cosmic-files").args(&files).status().is_ok_and(|s| s.success()) {
+        return;
+    }
+    let uris: Vec<_> = files.iter().filter_map(|p| url::Url::from_file_path(p).ok()).collect();
+    if !uris.is_empty() && Command::new("busctl")
+        .args(["--user", "--timeout=5s", "call", "org.freedesktop.FileManager1",
+               "/org/freedesktop/FileManager1", "org.freedesktop.FileManager1", "ShowItems", "ass"])
+        .arg(uris.len().to_string()).args(uris.iter().map(url::Url::as_str)).arg("")
+        .stdout(Stdio::null()).stderr(Stdio::null())
+        .status().is_ok_and(|s| s.success()) {
+        return;
+    }
+    wezterm_open_url::open_url(&parent.to_string_lossy());
 }

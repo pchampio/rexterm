@@ -74,10 +74,10 @@ impl std::fmt::Display for DataClosed {
 }
 impl std::error::Error for DataClosed {}
 
-pub async fn next_binary(socket: &mut Socket) -> Result<Vec<u8>> {
+pub async fn next_binary(socket: &mut Socket) -> Result<tokio_tungstenite::tungstenite::Bytes> {
     loop {
         match socket.next().await {
-            Some(Ok(Message::Binary(bytes))) => return Ok(bytes.to_vec()),
+            Some(Ok(Message::Binary(bytes))) => return Ok(bytes),
             Some(Ok(Message::Close(frame))) => {
                 return Err(DataClosed {
                     code: frame.as_ref().map(|f| f.code.into()),
@@ -112,40 +112,104 @@ impl ApcParser {
             pending: Vec::new(),
         }
     }
-    pub fn feed(&mut self, bytes: &[u8]) -> Result<Vec<Part>> {
-        let mut parts = Vec::new();
-        let mut output = Vec::new();
-        for &byte in bytes {
-            self.pending.push(byte);
-            loop {
-                if self.pending.starts_with(&self.prefix) {
-                    ensure!(self.pending.len() <= 1024 * 1024, "Rex APC exceeds 1 MiB");
-                    if self.pending.ends_with(b"\x1b\\") {
-                        if !output.is_empty() {
-                            parts.push(Part::Output(std::mem::take(&mut output)));
-                        }
-                        let json = &self.pending[self.prefix.len()..self.pending.len() - 2];
-                        parts.push(Part::Metadata(serde_json::from_slice(json)?));
-                        self.pending.clear();
+    /// Deliver ordinary VT data directly from the WebSocket buffer. Only an
+    /// unfinished prefix or metadata record survives between calls.
+    pub fn visit(
+        &mut self,
+        mut bytes: &[u8],
+        mut emit: impl FnMut(BorrowedPart<'_>) -> Result<()>,
+    ) -> Result<()> {
+        const LIMIT: usize = 1024 * 1024;
+        while !bytes.is_empty() {
+            if self.pending.is_empty() {
+                let Some(i) = memchr::memmem::find(bytes, &self.prefix) else {
+                    // A suffix shorter than the prefix may continue in the next frame.
+                    let start = bytes.len().saturating_sub(self.prefix.len() - 1);
+                    let split = memchr::memrchr(0x1b, &bytes[start..])
+                        .map(|i| start + i)
+                        .filter(|&i| self.prefix.starts_with(&bytes[i..]))
+                        .unwrap_or(bytes.len());
+                    if split > 0 {
+                        emit(BorrowedPart::Output(&bytes[..split]))?;
                     }
+                    self.pending.extend_from_slice(&bytes[split..]);
                     break;
+                };
+                if i > 0 {
+                    emit(BorrowedPart::Output(&bytes[..i]))?;
                 }
-                if self.prefix.starts_with(&self.pending) {
-                    break;
+                bytes = &bytes[i + self.prefix.len()..];
+                // Even a complete prefix can be the last thing in a frame.
+                self.pending.extend_from_slice(&self.prefix);
+            }
+            if self.pending.len() < self.prefix.len() {
+                if bytes[0] != self.prefix[self.pending.len()] {
+                    emit(BorrowedPart::Output(&self.pending))?;
+                    self.pending.clear();
+                    continue;
                 }
-                output.push(self.pending.remove(0));
+                self.pending.push(bytes[0]);
+                bytes = &bytes[1..];
+                continue;
+            }
+            let end = if self.pending.last() == Some(&0x1b) && bytes.first() == Some(&b'\\') {
+                Some(1)
+            } else {
+                memchr::memmem::find(bytes, b"\x1b\\").map(|i| i + 2)
+            };
+            let take = end.unwrap_or(bytes.len());
+            ensure!(take <= LIMIT - self.pending.len(), "Rex APC exceeds 1 MiB");
+            self.pending.extend_from_slice(&bytes[..take]);
+            bytes = &bytes[take..];
+            if end.is_some() {
+                let json = &self.pending[self.prefix.len()..self.pending.len() - 2];
+                let value = serde_json::from_slice(json)?;
+                self.pending.clear();
+                emit(BorrowedPart::Metadata(value))?;
             }
         }
-        if !output.is_empty() {
-            parts.push(Part::Output(output));
-        }
+        Ok(())
+    }
+
+    pub fn feed(&mut self, bytes: &[u8]) -> Result<Vec<Part>> {
+        let mut parts = Vec::new();
+        self.visit(bytes, |part| {
+            parts.push(match part {
+                BorrowedPart::Output(bytes) => Part::Output(bytes.to_vec()),
+                BorrowedPart::Metadata(value) => Part::Metadata(value),
+            });
+            Ok(())
+        })?;
         Ok(parts)
     }
+}
+
+pub enum BorrowedPart<'a> {
+    Output(&'a [u8]),
+    Metadata(Value),
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn plain_text_is_borrowed_and_prefix_mismatch_can_start_another_record() {
+        let mut parser = ApcParser::new(73);
+        let data = b"hello\x1b[31mred";
+        parser.visit(data, |part| {
+            let BorrowedPart::Output(bytes) = part else { panic!("unexpected metadata") };
+            assert_eq!(data.as_ptr(), bytes.as_ptr());
+            assert_eq!(data, bytes);
+            Ok(())
+        }).unwrap();
+        let input = b"\x1b_rex1;\x1b_rex1;73;{\"a\":1}\x1b\\";
+        let mut parts = Vec::new();
+        for byte in input {
+            parts.extend(parser.feed(&[*byte]).unwrap());
+        }
+        assert_eq!(parts, vec![Part::Output(b"\x1b_rex1;".to_vec()), Part::Metadata(serde_json::json!({"a":1}))]);
+    }
+
     #[test]
     fn metadata_at_every_boundary_and_foreign_apc() {
         let input =

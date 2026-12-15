@@ -752,6 +752,35 @@ impl Line {
         self.set_cell_impl(idx, cell, false, seqno);
     }
 
+    /// Append printable ASCII without rebuilding attributes, zones and
+    /// hyperlink caches for each byte. Edited lines use normal cell updates.
+    pub fn try_append_ascii(
+        &mut self,
+        x: usize,
+        text: &str,
+        attr: CellAttributes,
+        seqno: SequenceNo,
+    ) -> bool {
+        let CellStorage::C(cl) = &mut self.cells else {
+            return false;
+        };
+        if x != cl.len()
+            || text.is_empty()
+            || text.len() > u16::MAX as usize
+            || !text.bytes().all(|b| (0x20..=0x7e).contains(&b))
+        {
+            return false;
+        }
+        if attr.hyperlink().is_some() {
+            self.bits |= LineBits::HAS_HYPERLINK;
+        }
+        cl.append_ascii(text, attr);
+        self.invalidate_implicit_hyperlinks(seqno);
+        self.invalidate_zones();
+        self.update_last_change_seqno(seqno);
+        true
+    }
+
     /// Assign a cell using grapheme text with a known width and attributes.
     /// This is a micro-optimization over first constructing a Cell from
     /// the grapheme info. If assigning this particular cell can be optimized

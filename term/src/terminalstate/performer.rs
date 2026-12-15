@@ -121,6 +121,35 @@ impl<'a> Performer<'a> {
         self.prompt_text();
 
         let seqno = self.seqno;
+        // A common shell output row fits without wrapping or overwriting
+        // cells. Keep the general path for DEC graphics and Unicode clusters.
+        let charset = if self.shift_out {
+            self.g1_charset
+        } else {
+            self.g0_charset
+        };
+        let x = self.cursor.x;
+        let right = self.left_and_right_margins.end;
+        if charset == CharSet::Ascii
+            && !self.wrap_next
+            && !self.insert
+            && self.print.len() <= right.saturating_sub(x)
+        {
+            let y = self.screen().phys_row(self.cursor.y);
+            let attr = self.pen.clone();
+            if self
+                .state
+                .screen_mut()
+                .line_mut(y)
+                .try_append_ascii(x, &self.print, attr, seqno)
+            {
+                let end = x + self.print.len();
+                self.cursor.x = end.min(right.saturating_sub(1));
+                self.wrap_next = end == right && self.dec_auto_wrap;
+                self.print.clear();
+                return;
+            }
+        }
         let mut p = std::mem::take(&mut self.print);
         let normalized: String;
         let text = if self.config.normalize_output_to_unicode_nfc()
@@ -271,8 +300,10 @@ impl<'a> Performer<'a> {
         match action {
             Action::Print(c) => self.print(c),
             Action::PrintString(s) => {
-                for c in s.chars() {
-                    self.print(c)
+                if let Some(title) = self.accumulating_title.as_mut() {
+                    title.push_str(&s);
+                } else {
+                    self.print.push_str(&s);
                 }
             }
             Action::Control(code) => self.control(code),

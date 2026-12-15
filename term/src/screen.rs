@@ -28,6 +28,9 @@ pub struct Screen {
     /// increment this.  We use this offset to translate between
     /// PhysRowIndex and StableRowIndex.
     stable_row_index_offset: usize,
+    /// Cell at the centre of a scrolled viewport. Keep the column remainder
+    /// across repeated rewraps, including through a temporary resize preview.
+    reading_position: Option<(StableRowIndex, usize)>,
 
     /// config so we can access Maximum number of lines of scrollback
     config: Arc<dyn TerminalConfiguration>,
@@ -94,6 +97,7 @@ impl Screen {
             physical_rows,
             physical_cols,
             stable_row_index_offset: 0,
+            reading_position: None,
             dpi: size.dpi,
             keyboard_stack: vec![],
             saved_cursor: None,
@@ -123,11 +127,17 @@ impl Screen {
         let mut logical_cursor_x: Option<usize> = None;
         let mut adjusted_cursor = (cursor_x, cursor_y);
         let tracked = std::mem::take(&mut self.tracked_rows);
+        let reading = self.reading_position.take()
+            .and_then(|(row, col)| self.stable_row_to_phys(row).map(|phys| (phys, col)));
+        let mut reading_offset = None;
         let mut tracked_offset: [Option<usize>; 2] = [None, None];
 
         for (phys_idx, mut line) in self.lines.drain(..).enumerate() {
             line.update_last_change_seqno(seqno);
             let was_wrapped = line.last_cell_was_wrapped();
+            if let Some((_, col)) = reading.filter(|(row, _)| *row == phys_idx) {
+                reading_offset = Some(logical_line.as_ref().map_or(0, |l| l.len()) + col);
+            }
             for (slot, row) in tracked.iter().enumerate() {
                 if *row == Some(phys_idx) {
                     // Cells that precede the tracked row in its logical line.
@@ -215,6 +225,11 @@ impl Screen {
                         }
                     }
                 }
+            }
+            if let Some(offset) = reading_offset.take() {
+                let part = (offset / physical_cols).min(pieces.len().saturating_sub(1));
+                let row = self.stable_row_index_offset + rewrapped.len() + part;
+                self.reading_position = Some((row as StableRowIndex, offset % physical_cols));
             }
             rewrapped.extend(pieces);
         }
@@ -382,6 +397,19 @@ impl Screen {
             visibility: cursor.visibility,
             seqno,
         }
+    }
+
+    pub fn track_reading_position(&mut self, top: StableRowIndex) {
+        let row = top + (self.physical_rows / 2) as StableRowIndex;
+        if self.allow_scrollback {
+            self.reading_position = self.stable_row_to_phys(row).map(|idx| {
+                (row, (self.physical_cols / 2).min(self.lines[idx].len().saturating_sub(1)))
+            });
+        }
+    }
+
+    pub fn reading_row(&self) -> Option<StableRowIndex> {
+        self.reading_position.map(|(row, _)| row)
     }
 
     /// Remove rows of the scrollback that are directly above the visible

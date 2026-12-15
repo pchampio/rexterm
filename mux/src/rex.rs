@@ -1,4 +1,5 @@
 //! Native Rex domains: server-owned sessions, GUI-owned rendering and overlays.
+mod idle;
 use crate::{
     Mux, MuxNotification,
     domain::{Domain, DomainId, DomainState, SplitSource, alloc_domain_id},
@@ -39,6 +40,7 @@ pub struct RexDomain {
     config: config::RexDomain,
     state: Mutex<State>,
     applying: smol::lock::Mutex<()>,
+    switching: smol::lock::Mutex<()>,
     attachment: Mutex<Option<(PaneId, WindowId, TabId)>>,
     /// A control connection made before the first attach (the shell
     /// attachment checks the server with it): attach uses it once.
@@ -75,11 +77,10 @@ struct State {
     /// them after the last view: a closed active tab goes to its left neighbor.
     tab_order: Vec<String>,
     active_tab_window: Option<String>,
-    /// The terminals of the sessions that you left last, by session (the
-    /// most recent first in parked_order). Their data channels stay open, so
-    /// a switch back shows them at once instead of opening each terminal again.
-    parked_panes: HashMap<String, HashMap<String, Arc<RexPane>>>,
-    parked_order: Vec<String>,
+    /// Recent sessions first, followed by idle previews. Data sockets close
+    /// on detach. The last layout and terminal screens stay in memory.
+    parked: Vec<ParkedSession>,
+    session_list: Option<(std::time::Instant, Vec<Value>)>,
     /// The tab order (server windows) after a tab move that the GUI showed at
     /// once, and when: views from before the move do not undo it meanwhile.
     pending_order: Option<(Vec<String>, std::time::Instant)>,
@@ -100,8 +101,24 @@ fn forwards() -> &'static Mutex<HashMap<String, wezterm_rex::forward::Forward>> 
     static FORWARDS: std::sync::OnceLock<Mutex<HashMap<String, wezterm_rex::forward::Forward>>> = std::sync::OnceLock::new();
     FORWARDS.get_or_init(|| Mutex::new(HashMap::new()))
 }
-/// How many left sessions keep their terminals.
 const PARKED_SESSIONS: usize = 3;
+
+struct ParkedSession {
+    id: String,
+    view: Value,
+    panes: HashMap<String, Arc<RexPane>>,
+}
+impl ParkedSession {
+    // A speculative view must be complete locally. Never start a missing
+    // block (or wait for a server reply) in the preview path.
+    fn ready(&self) -> bool {
+        !view_is_empty(&self.view) && self.view["windows"].as_array().into_iter().flatten()
+            .flat_map(|w| w["layers"].as_array().into_iter().flatten())
+            .filter(|layer| layer["state"]!="minimized")
+            .flat_map(|layer| layer["blocks"].as_array().into_iter().flatten())
+            .all(|block| block["block_id"].as_str().is_some_and(|id| self.panes.contains_key(id)))
+    }
+}
 
 /// The frame of an agent shell popup: the command, its state, and the keys.
 fn agent_popup_frame(info: Option<&(String, Option<i64>)>) -> PopupFrame {
@@ -191,6 +208,7 @@ impl RexDomain {
             config,
             state: Mutex::new(State::default()),
             applying: smol::lock::Mutex::new(()),
+            switching: smol::lock::Mutex::new(()),
             attachment: Mutex::new(None),
             connected: Mutex::new(None),
         }
@@ -395,7 +413,8 @@ impl RexDomain {
             .context("Rex view has no revision")?;
         {
             let s = self.state.lock();
-            if s.revision.is_some_and(|r| r >= revision) {
+            if view["session_id"].as_str().is_some_and(|id| id != s.session)
+                || s.revision.is_some_and(|r| r >= revision) {
                 return Ok(());
             }
         }
@@ -899,17 +918,27 @@ impl RexDomain {
             }
         }).detach();
     }
-    /// The sessions of the server over the attached connection (one round
-    /// trip). The empty ones end later, in the background (live_sessions).
+    /// The chooser uses the last idle refresh. Cleanup still runs on demand.
     async fn session_list(&self) -> Result<Vec<Value>> {
-        let (client, _) = self.connection()?;
-        let listed = client.call("session.list", json!({})).await?;
+        let cached = self.state.lock().session_list.as_ref()
+            .filter(|(at, _)| at.elapsed() < std::time::Duration::from_secs(15))
+            .map(|(_, list)| list.clone());
         let domain = self.id;
         promise::spawn::spawn(async move {
             let Some(domain) = Mux::get().get_domain(domain) else { return };
             let Some(rex) = domain.downcast_ref::<RexDomain>() else { return };
-            if let Err(error) = rex.live_sessions().await { log::debug!("Rex empty session cleanup: {error:#}"); }
+            let generation = rex.state.lock().generation;
+            match rex.live_sessions().await {
+                Ok(list) => rex.cache_sessions(generation, list),
+                Err(error) => log::debug!("Rex empty session cleanup: {error:#}"),
+            }
         }).detach();
+        if let Some(list) = cached {
+            log::debug!("Rex session chooser cache hit");
+            return Ok(list);
+        }
+        let (client, _) = self.connection()?;
+        let listed = client.call("session.list", json!({})).await?;
         Ok(listed["sessions"].as_array().cloned().unwrap_or_default())
     }
     async fn live_sessions(&self) -> Result<Vec<Value>> {
@@ -935,96 +964,10 @@ impl RexDomain {
         }
         Ok(live)
     }
-    /// Show session `target` (an ID or a name; a new session if no session
-    /// has that name). `label`: the name of the session `target` (the chooser
-    /// gives it), for a session that ended since the list was made.
-    async fn switch_session(&self, target: &str, label: Option<&str>) -> Result<()> {
-        let (client, previous) = self.connection()?;
-        // The chooser already supplies a server ID. Do not repeat its list
-        // request (and a whole SSH round trip) before attaching that session.
-        let found = if target.strip_prefix("session:").is_some_and(|id|
-            id.len() == 36 && id.bytes().enumerate().all(|(i, b)|
-                if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() })) {
-            Some(target.to_owned())
-        } else {
-            // An empty session of that name ends here; a new one starts.
-            let sessions = self.live_sessions().await?;
-            sessions.iter()
-                .find(|s| s["session_id"] == target || s["label"] == target)
-                .and_then(|s| s["session_id"].as_str()).map(str::to_owned)
-        };
-        let mut session = match found {
-            Some(s) => s,
-            None => client
-                .call(
-                    "session.create",
-                    json!({"label":target,"initial_windows":[{"layout":self.shell(None,self.config.initial_cwd.clone(),None)}]}),
-                )
-                .await?["session_id"]
-                .as_str()
-                .context("created session ID")?
-                .to_owned(),
-        };
-        if session == previous {
-            return Ok(());
-        }
-        let old_panes=self.state.lock().panes.values().cloned().collect::<Vec<_>>();
-        for pane in &old_panes {pane.input.lock().suspended=true;}
-        let attach = client.enqueue("session.attach", json!({"session_id":session}));
-        // The kept terminals of the target session: claim them in the same
-        // round trip as the attach (the requests keep their order).
-        let kept: Vec<String> = self.state.lock().parked_panes.get(&session)
-            .map(|panes| panes.keys().cloned().collect()).unwrap_or_default();
-        let claim = match &attach {
-            Ok(_) if !kept.is_empty() => client.enqueue("session.own_block",
-                json!({"session_id":session,"block_ids":kept,"mode":"take"})).ok(),
-            _ => None,
-        };
-        // Their data channels reconnect now: the requests go after the attach.
-        let waking: Vec<Arc<RexPane>> = self.state.lock().parked_panes.get(&session)
-            .map(|panes| panes.values().cloned().collect()).unwrap_or_default();
-        if attach.is_ok() { for pane in &waking { pane.actor.park(false); } }
-        let mut response = match async { attach?.await }.await {
-            Ok(response)=>response,
-            Err(error)=>{
-                for pane in &old_panes {pane.input.lock().suspended=false;}
-                for pane in &waking { pane.actor.park(true); }
-                // An empty session ended after the chooser listed it: a new
-                // one with its name.
-                let gone = error.downcast_ref::<wezterm_rex::transport::RpcError>().is_some_and(|e| e.0["code"]=="not_found");
-                if let Some(label) = label.filter(|_| gone) {
-                    log::info!("Rex session {session} ended: a new session {label} replaces it");
-                    return Box::pin(self.switch_session(label, None)).await;
-                }
-                return Err(error);
-            }
-        };
-        // The chooser lists the sessions without looking into them: one that
-        // has no pane left ends, and a new one with its name starts, as tmux
-        // makes a session that does not exist.
-        if view_is_empty(&response["view"]) {
-            let result: Result<Value> = async {
-                let listed = client.call("session.list", json!({})).await?;
-                let label = listed["sessions"].as_array().into_iter().flatten()
-                    .find(|s| s["session_id"] == session.as_str())
-                    .and_then(|s| s["label"].as_str()).unwrap_or(target).to_owned();
-                log::info!("Rex session {session} has no pane left: a new session {label} replaces it");
-                client.call("session.destroy", json!({"session_id":session})).await?;
-                for pane in &waking { pane.actor.park(true); }
-                self.state.lock().parked_panes.remove(&session);
-                session = client.call("session.create", json!({"label":label,
-                    "initial_windows":[{"layout":self.shell(None,self.config.initial_cwd.clone(),None)}]}))
-                    .await?["session_id"].as_str().context("created session ID")?.to_owned();
-                client.call("session.attach", json!({"session_id":session})).await
-            }.await;
-            response = match result {
-                Ok(response) => response,
-                Err(error) => {
-                    for pane in &old_panes {pane.input.lock().suspended=false;}
-                    return Err(error);
-                }
-            };
-        }
+    /// Publish the cached panes using the same mux path as an ordinary
+    /// switch. Before confirmation, hold their input in the ownership queue.
+    fn swap_session(&self, previous: String, session: String, preview: bool)
+        -> Result<(HashMap<String, String>, Vec<Arc<RexPane>>)> {
         let (reopen, restored) = {
             let mut state = self.state.lock();
             // The open agent popups stay with their session: their panes go
@@ -1044,14 +987,12 @@ impl RexDomain {
                 pane.actor.park(true);
                 state.panes.remove(block);
             }
-            state.parked_order.retain(|s| *s != previous && *s != session);
+            let restored = state.parked.iter().position(|p| p.id == session)
+                .map(|index| state.parked.remove(index).panes).unwrap_or_default();
             if !leaving.is_empty() {
-                state.parked_panes.insert(previous.clone(), leaving);
-                state.parked_order.insert(0, previous.clone());
-            }
-            let keep = state.parked_order.len().min(PARKED_SESSIONS);
-            for old in state.parked_order.split_off(keep) {
-                state.parked_panes.remove(&old);
+                let view = state.view.clone();
+                state.parked.insert(0, ParkedSession {id: previous.clone(), view, panes: leaving});
+                state.parked.truncate(PARKED_SESSIONS);
             }
             if !open.is_empty() { state.agent_popups_parked.insert(previous.clone(), open); }
             state.session = session.clone();
@@ -1060,10 +1001,12 @@ impl RexDomain {
             state.local_pane_focus = None;
             state.pending_order = None;
             state.focus_during_apply = false;
-            let restored = state.parked_panes.remove(&session).unwrap_or_default();
             for (block, pane) in &restored {
                 pane.dead.store(false, Ordering::Relaxed);
-                pane.input.lock().suspended = false;
+                let mut input = pane.input.lock();
+                input.suspended = false;
+                *input.pending.lock() = preview.then(Vec::new);
+                drop(input);
                 // It shows its last frame at once and reconnects now; input
                 // goes over the control channel meanwhile.
                 {let mut frame = pane.actor.frame.lock().unwrap(); frame.connected = true; frame.error = None;}
@@ -1073,7 +1016,7 @@ impl RexDomain {
             let reopen = state.agent_popups_parked.remove(&session).unwrap_or_default();
             log::debug!("Rex session switch {previous} -> {session}: parked {} popups, reopening {}, kept {} terminals, reused {}",
                 state.agent_popups_parked.get(&previous).map_or(0, |p| p.len()), reopen.len(),
-                state.parked_panes.get(&previous).map_or(0, |p| p.len()), restored.len());
+                state.parked.first().map_or(0, |p| p.panes.len()), restored.len());
             (reopen, restored.into_values().collect::<Vec<_>>())
         };
         let mux = Mux::get();
@@ -1081,18 +1024,168 @@ impl RexDomain {
             let dynpane: Arc<dyn Pane> = pane.clone();
             mux.add_pane(&dynpane)?;
         }
-        self.apply_view(response["view"].clone()).await?;
+        Ok((reopen, restored))
+    }
+
+    async fn restore_previous(&self, session: &str, previous: &str) -> Result<()> {
+        let view = self.state.lock().parked.iter().find(|p| p.id == previous).map(|p| p.view.clone()).context("missing previous layout")?;
+        let (popups, _) = self.swap_session(session.to_owned(), previous.to_owned(), false)?;
+        {
+            let mut state = self.state.lock();
+            state.parked.retain(|p| p.id != session);
+            state.session_list = None;
+        }
+        self.apply_view(view).await?;
+        self.reopen_popups(popups).await
+    }
+
+    /// Show session `target` (an ID or a name; a new session if no session
+    /// has that name). `label`: the name of the session `target` (the chooser
+    /// gives it), for a session that ended since the list was made.
+    async fn switch_session(&self, target: &str, label: Option<&str>) -> Result<()> {
+        let _switch = self.switching.lock().await;
+        let (client, previous) = self.connection()?;
+        let generation = self.state.lock().generation;
+        // The chooser already supplies a server ID. Do not repeat its list
+        // request (and a whole SSH round trip) before attaching that session.
+        let found = if target.strip_prefix("session:").is_some_and(|id|
+            id.len() == 36 && id.bytes().enumerate().all(|(i, b)|
+                if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() })) {
+            Some(target.to_owned())
+        } else {
+            // An empty session of that name ends here; a new one starts.
+            let sessions = self.live_sessions().await?;
+            sessions.iter()
+                .find(|s| s["session_id"] == target || s["label"] == target)
+                .and_then(|s| s["session_id"].as_str()).map(str::to_owned)
+        };
+        let creating = found.is_none();
+        let mut session = match found {
+            Some(s) => s,
+            None => client
+                .call(
+                    "session.create",
+                    json!({"label":target,"initial_windows":[{"layout":self.shell(None,self.config.initial_cwd.clone(),None)}]}),
+                )
+                .await?["session_id"]
+                .as_str()
+                .context("created session ID")?
+                .to_owned(),
+        };
+        if session == previous {
+            return Ok(());
+        }
+        let (cached, waking) = {
+            let state = self.state.lock();
+            let parked = state.parked.iter().find(|p| p.id == session);
+            let cached = parked.filter(|p| p.ready()).map(|p| p.view.clone());
+            let waking = parked.into_iter().flat_map(|p| p.panes.values().cloned()).collect::<Vec<_>>();
+            (cached, waking)
+        };
+        let old_panes=self.state.lock().panes.values().cloned().collect::<Vec<_>>();
+        for pane in &old_panes {pane.input.lock().suspended=true;}
+        let attach = client.enqueue("session.attach", json!({"session_id":session}));
+        // The kept terminals of the target session: claim them in the same
+        // round trip as the attach (the requests keep their order).
+        let kept = waking.iter().map(|pane| &pane.block).collect::<Vec<_>>();
+        let claim = match &attach {
+            Ok(_) if !kept.is_empty() => client.enqueue("session.own_block",
+                json!({"session_id":session,"block_ids":kept,"mode":"take"})).ok(),
+            _ => None,
+        };
+        // Their data channels reconnect now: the requests go after the attach.
+        if attach.is_ok() && cached.is_none() { for pane in &waking { pane.actor.park(false); } }
+        let mut preview = None;
+        if let (Ok(_), Some(view)) = (&attach, cached) {
+            let staged = self.swap_session(previous.clone(), session.clone(), true)?;
+            if let Err(error) = self.apply_view(view).await {
+                self.restore_previous(&session, &previous).await?;
+                return Err(error);
+            }
+            preview = Some(staged);
+            log::debug!("Rex cached session shown {session} before attach reply");
+        }
+        let result = async { attach?.await }.await;
+        anyhow::ensure!(self.state.lock().generation == generation, "Rex detached during switch");
+        if preview.is_some() && result.as_ref().map_or(true, |v| view_is_empty(&v["view"])) {
+            self.restore_previous(&session, &previous).await?;
+            preview = None;
+        }
+        let mut response = match result {
+            Ok(response)=>response,
+            Err(error)=>{
+                for pane in &old_panes {pane.input.lock().suspended=false;}
+                for pane in &waking { pane.actor.park(true); }
+                // An empty session ended after the chooser listed it: a new
+                // one with its name.
+                let gone = error.downcast_ref::<wezterm_rex::transport::RpcError>()
+                    .is_some_and(|e| matches!(e.0["code"].as_str(), Some("not_found" | "session_not_found")));
+                if let Some(label) = label.filter(|_| gone) {
+                    log::info!("Rex session {session} ended: a new session {label} replaces it");
+                    drop(_switch);
+                    return Box::pin(self.switch_session(label, None)).await;
+                }
+                return Err(error);
+            }
+        };
+        // The chooser lists the sessions without looking into them: one that
+        // has no pane left ends, and a new one with its name starts, as tmux
+        // makes a session that does not exist.
+        if view_is_empty(&response["view"]) {
+            let result: Result<Value> = async {
+                let listed = client.call("session.list", json!({})).await?;
+                let label = listed["sessions"].as_array().into_iter().flatten()
+                    .find(|s| s["session_id"] == session.as_str())
+                    .and_then(|s| s["label"].as_str()).unwrap_or(target).to_owned();
+                log::info!("Rex session {session} has no pane left: a new session {label} replaces it");
+                client.call("session.destroy", json!({"session_id":session})).await?;
+                for pane in &waking { pane.actor.park(true); }
+                self.state.lock().parked.retain(|p| p.id != session);
+                session = client.call("session.create", json!({"label":label,
+                    "initial_windows":[{"layout":self.shell(None,self.config.initial_cwd.clone(),None)}]}))
+                    .await?["session_id"].as_str().context("created session ID")?.to_owned();
+                client.call("session.attach", json!({"session_id":session})).await
+            }.await;
+            response = match result {
+                Ok(response) => response,
+                Err(error) => {
+                    for pane in &old_panes {pane.input.lock().suspended=false;}
+                    return Err(error);
+                }
+            };
+        }
+        if creating {self.state.lock().session_list=None;}
+        log::debug!("Rex verified session {session}");
+        let (reopen, restored) = match preview {
+            Some(staged) => staged,
+            None => self.swap_session(previous.clone(), session.clone(), false)?,
+        };
+        if let Err(error) = self.apply_view(response["view"].clone()).await {
+            for pane in &restored { pane.input.lock().pending.lock().take(); }
+            if self.state.lock().parked.iter().any(|p| p.id == previous) {
+                self.restore_previous(&session, &previous).await?;
+                let _ = client.call("session.detach", json!({"session_id":session})).await;
+            }
+            return Err(error);
+        }
         // A kept terminal missed the events of its session while you were
         // away: ask for its state again (not before it shows).
         let claimed = match claim { Some(claim) => claim.await.is_ok(), None => true };
         for pane in restored {
-            if pane.dead.load(Ordering::Relaxed) { continue; }
+            if pane.dead.load(Ordering::Relaxed) || !self.state.lock().panes.contains_key(&pane.block) {
+                pane.input.lock().pending.lock().take();
+                continue;
+            }
+            if claimed { pane.input.lock().flush_pending(); }
             let client = client.clone(); let session = session.clone();
             promise::spawn::spawn(async move {
                 if !claimed {
                     if let Err(error) = client.call("session.own_block", json!({"session_id":session,"block_ids":[pane.block],"mode":"take"})).await {
                         log::debug!("Rex kept terminal: {error:#}");
+                        pane.input.lock().pending.lock().take();
+                        return;
                     }
+                    pane.input.lock().flush_pending();
                 }
                 let (status, process) = smol::future::zip(pane.refresh_status(), pane.refresh_process()).await;
                 if let Err(error) = status.and(process) { log::debug!("Rex kept terminal metadata: {error:#}"); }
@@ -1100,6 +1193,16 @@ impl RexDomain {
                 if let Err(error) = pane.send_size(size) { log::debug!("Rex kept terminal size: {error:#}"); }
             }).detach();
         }
+        self.reopen_popups(reopen).await?;
+        // The new session shows already: the detach of the old one does not
+        // hold the switch (it goes out now, so it stays before a later attach).
+        let detach = client.enqueue("session.detach", json!({"session_id":previous}))?;
+        promise::spawn::spawn(async move {
+            if let Err(error) = detach.await { log::error!("Rex session detach: {error:#}"); }
+        }).detach();
+        Ok(())
+    }
+    async fn reopen_popups(&self, reopen: HashMap<String, String>) -> Result<()> {
         if !reopen.is_empty() {
             for (block, window) in reopen {
                 // The command may have ended and its terminal closed meanwhile.
@@ -1109,12 +1212,6 @@ impl RexDomain {
             }
             self.relayout().await?;
         }
-        // The new session shows already: the detach of the old one does not
-        // hold the switch (it goes out now, so it stays before a later attach).
-        let detach = client.enqueue("session.detach", json!({"session_id":previous}))?;
-        promise::spawn::spawn(async move {
-            if let Err(error) = detach.await { log::error!("Rex session detach: {error:#}"); }
-        }).detach();
         Ok(())
     }
     pub fn move_floating_pane(&self, pane_id: PaneId, left: usize, top: usize) {
@@ -1230,8 +1327,7 @@ impl RexDomain {
             match claim.await {
                 Ok(_)=>{
                     let input=prepared.input.lock();
-                    let pending=input.pending.lock().take().unwrap_or_default();
-                    for (method,payload) in pending {if let Err(error)=input.call(&method,payload){log::error!("Rex pending input: {error:#}");}}
+                    input.flush_pending();
                 },
                 Err(error)=>{
                     let input=prepared.input.lock();input.pending.lock().take();
@@ -1388,6 +1484,13 @@ impl Domain for RexDomain {
             s.generation
         };
         self.apply_view(initial_view).await?;
+        let mut sessions = list["sessions"].as_array().cloned().unwrap_or_default();
+        let current = self.state.lock().session.clone();
+        if !sessions.iter().any(|s| s["session_id"] == current) {
+            sessions.push(json!({"session_id":current, "label":self.config.session}));
+        }
+        self.cache_sessions(generation, sessions);
+        self.start_idle_cache(generation);
         drop(builder);
         let id = self.id;
         let mut seq = response.seq;
@@ -1445,6 +1548,11 @@ impl Domain for RexDomain {
                     }
                     continue;
                 }
+                // A cached layout may be visible before attach is verified.
+                // Resolve events against the confirmed session after a switch
+                // (including rollback). RPC replies use a separate channel.
+                let _switch = domain.switching.lock().await;
+                if domain.state.lock().generation != generation {break}
                 // kill-session here or `rex kill` elsewhere: leave like a detach.
                 if envelope["type"]=="session_destroyed" && envelope["payload"]["session_id"].as_str().is_some_and(|id|id==domain.state.lock().session) {
                     if let Err(e)=domain.detach(){log::error!("Rex session destroyed: {e:#}")}
@@ -1497,8 +1605,8 @@ impl Domain for RexDomain {
             s.generation += 1;
             s.client = None;
             s.revision = None;
-            s.parked_panes.clear();
-            s.parked_order.clear();
+            s.parked.clear();
+            s.session_list = None;
             (std::mem::take(&mut s.tabs), std::mem::take(&mut s.panes))
         };
         for (_, p) in panes {
@@ -1610,6 +1718,7 @@ impl Domain for RexDomain {
 }
 
 struct Input {
+    activity: Arc<Mutex<std::time::Instant>>,
     pending: Mutex<Option<Vec<(String,Value)>>>,
     suspended: bool,
     client: Client,
@@ -1619,7 +1728,16 @@ struct Input {
     dead: Arc<AtomicBool>,
 }
 impl Input {
+    fn flush_pending(&self) {
+        let pending = self.pending.lock().take().unwrap_or_default();
+        for (method, payload) in pending {
+            if let Err(error) = self.call(&method, payload) { log::error!("Rex pending input: {error:#}"); }
+        }
+    }
     fn call(&self, method: &str, payload: Value) -> Result<()> {
+        if matches!(method, "block.event" | "com.superlogical.terminal.write") {
+            *self.activity.lock() = std::time::Instant::now();
+        }
         // Resize/key-release notifications for the old tab can arrive while
         // session.attach has already switched the control stream.
         if self.suspended || (self.dead.load(Ordering::Relaxed) && method!="block.close") {return Ok(());}
@@ -1782,6 +1900,8 @@ impl RexPane {
             "palette":palette.colors.0.iter().enumerate().map(|(i,c)|format!("{i}={}",c.to_rgb_string())).collect::<Vec<_>>()
         }});
         let theme_client=client.clone();
+        let activity = Arc::new(Mutex::new(std::time::Instant::now()));
+        let output_activity = activity.clone();
         let actor = Actor::start_with_config_deferred(
             endpoint.clone(),
             client.clone(),
@@ -1789,6 +1909,9 @@ impl RexPane {
             block.clone(),
             Arc::new(config::TermConfig::new()),
             move |event| {
+                if matches!(&event, Event::Updated) {
+                    *output_activity.lock() = std::time::Instant::now();
+                }
                 if matches!(&event,Event::Activated) {
                     if let Ok(reply)=theme_client.enqueue("com.superlogical.terminal.set_theme",theme.clone()) {
                         tokio::spawn(async move {if let Err(error)=reply.await {log::debug!("Rex initial theme: {error:#}");}});
@@ -1816,6 +1939,7 @@ impl RexPane {
         .await?;
         let dead=Arc::new(AtomicBool::new(false));
         let input = Input {
+            activity,
             pending: Mutex::new(None),
             suspended:false,
             dead:dead.clone(),
@@ -2048,7 +2172,7 @@ impl RexPane {
             client.call("block.close", json!({"session_id": session, "block_id": block})).await?;
             return Ok(json!({"closed": block}));
         }
-        if method == "wezterm.download" {
+        if method == "wezterm.download" || method == "wezterm.image_preview" {
             // Files of the Rex host to this machine (/tmp unless dir is set).
             let (client, session) = {
                 let i = self.input.lock();
@@ -2056,14 +2180,36 @@ impl RexPane {
             };
             let block = self.block.clone();
             let endpoint = self.endpoint.clone();
-            let dir = std::path::PathBuf::from(payload["dir"].as_str().unwrap_or("/tmp"));
+            if method == "wezterm.image_preview" {
+                let path = payload["path"].as_str().context("image path")?;
+                let stream = wezterm_rex::upload::Download::begin(&client, &endpoint, &session, &block, path).await?;
+                return Ok(serde_json::to_value(stream)?);
+            }
+            let dir = std::path::PathBuf::from(payload["dir"].as_str().unwrap_or(wezterm_rex::upload::DOWNLOAD_DIR));
             let paths = payload["paths"].as_array().context("download paths")?.iter()
                 .map(|v| v.as_str().map(str::to_owned).context("download path")).collect::<Result<Vec<_>>>()?;
+            let progress = Arc::new(std::sync::atomic::AtomicI32::new(-1));
+            let mux = Mux::get();
+            if let Some((_, id, _)) = mux.resolve_pane_id(self.id) {
+                if let Some(window) = mux.get_window(id) {
+                    window.track_download(&progress);
+                }
+            }
             return smol::unblock(move || -> Result<Value> {
                 tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
                     let mut written = Vec::new();
-                    for path in paths {
-                        let target = wezterm_rex::upload::download(&client, &endpoint, &session, &block, &path, &dir).await
+                    // Open one Rex ticket at a time. Each file occupies an
+                    // equal part of the batch bar, filled by its byte count.
+                    let count = paths.len() as u64;
+                    for (index, path) in paths.into_iter().enumerate() {
+                        let update = |received: u64, size: u64| {
+                            let pct = if size == 0 { -1 } else {
+                                let file = (received.saturating_mul(100) / size).min(99);
+                                ((index as u64 * 100 + file) / count) as i32
+                            };
+                            progress.store(pct, Ordering::Relaxed);
+                        };
+                        let target = wezterm_rex::upload::download(&client, &endpoint, &session, &block, &path, &dir, update).await
                             .with_context(|| format!("download of {path}"))?;
                         written.push(target.to_string_lossy().into_owned());
                     }
@@ -2209,6 +2355,7 @@ impl RexPane {
         let local_focus=rex.config.independent && matches!(method,"session.new_window"|"session.new_split"|"session.new_layer") && payload["focus"]==true;
         if local_focus {payload["focus"]=json!(false);}
         let reply=client.call(method,payload).await?;
+        if method=="session.set_label" {rex.state.lock().session_list=None;}
         if local_focus {
             rex.refresh().await?;
             if let Some(block)=reply["block_ids"][0].as_str() {rex.focus_local(block)?;}
@@ -2222,7 +2369,7 @@ impl RexPane {
     /// take), and then the size of this pane applies.
     fn claim(&self) {
         let input=self.input.lock();
-        if input.suspended || self.dead.load(Ordering::Relaxed) || self.detached.load(Ordering::Relaxed) {return;}
+        if input.suspended || input.pending.lock().is_some() || self.dead.load(Ordering::Relaxed) || self.detached.load(Ordering::Relaxed) {return;}
         let me=input.client.id();
         if me.is_empty() {return;}
         {
@@ -2431,6 +2578,12 @@ impl Pane for RexPane {
     }
     fn get_logical_lines(&self, range: Range<isize>) -> Vec<LogicalLine> {
         impl_get_logical_lines_via_get_lines(self, range)
+    }
+    fn track_reading_position(&self, top: isize) {
+        self.actor.terminal.lock().unwrap().screen_mut().track_reading_position(top);
+    }
+    fn reading_row(&self) -> Option<isize> {
+        self.actor.terminal.lock().unwrap().screen().reading_row()
     }
     fn get_dimensions(&self) -> RenderableDimensions {
         terminal_get_dimensions(&mut self.actor.terminal.lock().unwrap())

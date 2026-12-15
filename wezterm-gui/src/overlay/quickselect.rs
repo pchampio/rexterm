@@ -925,13 +925,14 @@ impl QuickSelectRenderable {
         line.overlay_text_with_attribute(
             0,
             &format!(
-                "Select: {}  (type highlighted prefix to {}, uppercase pastes, ESC to cancel)",
+                "Select: {}  (type highlighted prefix to {}{}, ESC to cancel)",
                 self.selection,
                 if self.args.label.is_empty() {
                     "copy"
                 } else {
                     &self.args.label
                 },
+                if self.args.disable_paste { "" } else { ", uppercase pastes" },
             ),
             rev,
             SEQ_ZERO,
@@ -1169,6 +1170,7 @@ impl QuickSelectRenderable {
     }
 
     fn select_and_copy_match_number(&mut self, n: usize, paste: bool) {
+        let paste = paste && !self.args.disable_paste;
         let result = self.results[n].clone();
         let link = self.links.get(&(result.start_y, result.start_x)).cloned();
 

@@ -14,6 +14,10 @@ use wezterm_rex::{
 async fn snapshot_and_resume_against_rex() -> Result<()> {
     let endpoint = std::env::var("REX_TEST_ENDPOINT").context("explicit test server required")?;
     let (client, _events) = Client::connect(endpoint.clone()).await?;
+    let version = client.call("server.version", json!({})).await?;
+    let supported = version["api_revision"].as_u64().context("server API")?;
+    ensure!(client.api_revision() == supported.min(transport::API_REVISION), "did not negotiate newest mutual API");
+    eprintln!("negotiated Rex API {}", client.api_revision());
     ensure!(
         client
             .call("wezterm.nonexistent_method", json!({}))
@@ -126,7 +130,7 @@ async fn native_actor_cells_history_and_resize_impl(wait_ready:bool) -> Result<(
     impl wezterm_term::TerminalConfiguration for TestConfig {fn color_palette(&self)->wezterm_term::color::ColorPalette {Default::default()}}
     let endpoint=std::env::var("REX_TEST_ENDPOINT")?;
     let (client,_events)=Client::connect(endpoint.clone()).await?;
-    let created=client.call("session.create",json!({"label":"wezterm-rex-native-test","initial_windows":[{"layout":{"block":{"flavor":"com.superlogical.terminal.shell","options":{"shell":"none","login":false,"command":["/bin/sh"]}}}}]})).await?;
+    let created=client.call("session.create",json!({"label":format!("wezterm-rex-native-test-{wait_ready}"),"initial_windows":[{"layout":{"block":{"flavor":"com.superlogical.terminal.shell","options":{"shell":"none","login":false,"command":["/bin/sh"]}}}}]})).await?;
     let session=created["session_id"].as_str().context("session")?.to_owned();
     let block=created["initial_windows"][0]["block_ids"][0].as_str().context("block")?.to_owned();
     let result=async {
@@ -142,7 +146,7 @@ async fn native_actor_cells_history_and_resize_impl(wait_ready:bool) -> Result<(
             if text.lines().any(|l|l.trim()=="NATIVE_DONE") {
                 ensure!(first==f.base,"history starts at wrong row");
                 let nums=text.lines().filter_map(|l|l.trim().strip_prefix("NATIVE_")?.parse::<usize>().ok()).collect::<Vec<_>>();
-                ensure!(nums==(1..=150).collect::<Vec<_>>(),"history omitted/reordered rows");
+                ensure!(nums==(1..=150).collect::<Vec<_>>(),"history omitted/reordered rows: {nums:?}");
                 let row=rows.iter().find(|r|r.as_str().to_string().trim_start().starts_with("RED_界_é")).context("Unicode row")?;
                 ensure!(row.visible_cells().any(|c|c.str()=="界" && c.width()==2),"wide cell lost");
                 ensure!(row.visible_cells().any(|c|c.str()=="é"),"combining grapheme lost");

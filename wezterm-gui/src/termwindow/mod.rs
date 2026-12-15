@@ -233,6 +233,7 @@ pub struct PaneState {
     /// Otherwise, the viewport is at the bottom of the
     /// scrollback.
     viewport: Option<StableRowIndex>,
+    viewport_size: Option<(usize, usize)>,
     selection: Selection,
     /// If is_some(), rather than display the actual tab
     /// contents, we're overlaying a little internal application
@@ -1760,10 +1761,16 @@ impl TermWindow {
             pane: MuxPane,
         ) -> anyhow::Result<()> {
             let again = if let Some(lua) = lua {
-                let args = lua.pack_multi((window.clone(), pane))?;
-
-                if let Err(err) = config::lua::emit_event(&lua, (name.clone(), args)).await {
-                    log::error!("while processing {} event: {:#}", name, err);
+                // A session switch can retire the pane between scheduling
+                // its status update and running Lua. Drain any queued update
+                // for the new active pane as usual.
+                if !matches!(name.as_str(), "update-status" | "update-right-status")
+                    || Mux::get().get_pane(pane.0).is_some()
+                {
+                    let args = lua.pack_multi((window.clone(), pane))?;
+                    if let Err(err) = config::lua::emit_event(&lua, (name.clone(), args)).await {
+                        log::error!("while processing {} event: {:#}", name, err);
+                    }
                 }
                 true
             } else {
@@ -3686,6 +3693,32 @@ impl TermWindow {
         position: Option<StableRowIndex>,
         dims: RenderableDimensions,
     ) {
+        if let Some(top) = position.filter(|&top| top < dims.physical_top) {
+            if let Some(pane) = Mux::get().get_pane(pane_id) {
+                pane.track_reading_position(top.max(dims.scrollback_top));
+            }
+        }
+        self.apply_viewport(pane_id, position, dims);
+    }
+
+    fn recenter_scrollback(&mut self, pane: &Arc<dyn Pane>, dims: RenderableDimensions) {
+        let id = pane.pane_id();
+        let (Some(top), Some((cols, rows))) = ({
+            let state = self.pane_state(id);
+            (state.viewport, state.viewport_size)
+        }) else { return };
+        if (cols, rows) == (dims.cols, dims.viewport_rows) { return; }
+        let middle = pane.reading_row().unwrap_or(top + (rows / 2) as isize);
+        let new_top = (middle - (dims.viewport_rows / 2) as isize)
+            .clamp(dims.scrollback_top, dims.physical_top);
+        self.pane_state(id).copy_scroll = None;
+        if let Some(copy) = pane.downcast_ref::<CopyOverlay>() {
+            copy.recenter_after_resize(top, rows, new_top, dims);
+        }
+        self.apply_viewport(id, Some(new_top), dims);
+    }
+
+    fn apply_viewport(&mut self, pane_id: PaneId, position: Option<StableRowIndex>, dims: RenderableDimensions) {
         let pos = match position {
             Some(pos) => {
                 // Drop out of scrolling mode if we're off the bottom
@@ -3699,6 +3732,7 @@ impl TermWindow {
         };
 
         let mut state = self.pane_state(pane_id);
+        state.viewport_size = Some((dims.cols, dims.viewport_rows));
         if pos != state.viewport {
             state.viewport = pos;
 

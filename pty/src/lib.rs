@@ -97,6 +97,11 @@ pub trait MasterPty: Downcast + Send {
     /// Obtain a readable handle; output from the slave(s) is readable
     /// via this stream.
     fn try_clone_reader(&self) -> Result<Box<dyn std::io::Read + Send>, Error>;
+    /// A single consumer that can gather a burst into one parser buffer.
+    /// Non-PTY backends retain their normal blocking reader.
+    fn try_clone_gathering_reader(&self) -> Result<Box<dyn std::io::Read + Send>, Error> {
+        self.try_clone_reader()
+    }
     /// Obtain a writable handle; writing to it will send data to the
     /// slave end.
     /// Dropping the writer will send EOF to the slave end.

@@ -182,6 +182,17 @@ impl ClusteredLine {
     }
 
     pub fn append_grapheme(&mut self, text: &str, cell_width: usize, attrs: CellAttributes) {
+        self.append_run(text, cell_width, cell_width, attrs);
+    }
+
+    pub fn append_ascii(&mut self, text: &str, attrs: CellAttributes) {
+        debug_assert!(text.is_ascii() && !text.is_empty() && text.len() <= u16::MAX as usize);
+        self.append_run(text, text.len(), 1, attrs);
+    }
+
+    // A single grapheme or a run of one-column cells with identical style.
+    // Only the former can have a wide cell.
+    fn append_run(&mut self, text: &str, cell_width: usize, last_width: usize, attrs: CellAttributes) {
         let cell_width = cell_width as u16;
         let new_cluster = match self.clusters.last() {
             Some(cluster) => {
@@ -204,7 +215,7 @@ impl ClusteredLine {
         }
         self.text.push_str(text);
 
-        if cell_width > 1 {
+        if last_width > 1 {
             let bitset = match self.is_double_wide.take() {
                 Some(mut bitset) => {
                     bitset.grow(new_cell_index + 1);
@@ -219,7 +230,7 @@ impl ClusteredLine {
             };
             self.is_double_wide.replace(bitset);
         }
-        self.last_cell_width = NonZeroU8::new(cell_width as u8);
+        self.last_cell_width = NonZeroU8::new(last_width as u8);
         self.len += cell_width as u32;
     }
 
@@ -372,6 +383,23 @@ impl<'a> Iterator for ClusterLineCellIter<'a> {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn ascii_after_wide_cell_wraps_only_the_last_column() {
+        let attr = CellAttributes::blank();
+        let mut bulk = ClusteredLine::new();
+        bulk.append_grapheme("界", 2, attr.clone());
+        let mut single = bulk.clone();
+        bulk.append_ascii(" abc", attr.clone());
+        for ch in [" ", "a", "b", "c"] {
+            single.append_grapheme(ch, 1, attr.clone());
+        }
+        assert_eq!(bulk, single);
+        bulk.set_last_cell_was_wrapped(true);
+        single.set_last_cell_was_wrapped(true);
+        assert_eq!(bulk, single);
+        assert_eq!(bulk.len(), 6);
+    }
 
     #[test]
     #[cfg(target_pointer_width = "64")]

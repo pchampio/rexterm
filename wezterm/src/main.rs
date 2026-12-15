@@ -18,6 +18,7 @@ use wezterm_gui_subcommands::*;
 
 mod asciicast;
 mod cli;
+mod image_preview;
 
 //    let message = "; ❤ 😍🤢\n\x1b[91;mw00t\n\x1b[37;104;m bleet\x1b[0;m.";
 
@@ -153,6 +154,13 @@ struct ImgCatCommand {
     /// Use snapshot-persistent Kitty graphics (automatic inside Rex).
     #[arg(long)]
     kitty: bool,
+    /// Reserve the same rows and print a clickable link instead of sending
+    /// image bytes. The file must remain on the host until it is opened.
+    #[arg(long, conflicts_with = "preview")]
+    on_demand: bool,
+    /// Preview a file interactively. Ctrl+S saves the original in /tmp.
+    #[arg(long)]
+    preview: bool,
     /// Specify the display width; defaults to "auto" which automatically selects
     /// an appropriate size.  You may also use an integer value `N` to specify the
     /// number of cells, or `Npx` to specify the number of pixels, or `N%` to
@@ -315,6 +323,31 @@ pub(crate) struct ImageInfo {
     pub format: image::ImageFormat,
 }
 
+fn write_kitty_image(
+    png: &[u8],
+    (cols, rows): (usize, usize),
+    passthru: TmuxPassthru,
+) -> anyhow::Result<()> {
+    use base64::Engine;
+    let mut out = std::io::stdout().lock();
+    // 3072 bytes encode to one 4096-byte Kitty chunk.
+    let chunks = png.chunks(3072);
+    let count = chunks.len();
+    for (i, chunk) in chunks.enumerate() {
+        let more = usize::from(i + 1 < count);
+        let header = if i == 0 {
+            format!("a=T,f=100,t=d,q=2,C=1,c={},r={},m={more}", cols.max(1), rows.max(1))
+        } else {
+            format!("m={more}")
+        };
+        let encoded = base64::engine::general_purpose::STANDARD.encode(chunk);
+        let sequence = format!("\x1b_G{header};{encoded}\x1b\\");
+        out.write_all(passthru.encode(sequence).as_bytes())?;
+    }
+    out.flush()?;
+    Ok(())
+}
+
 impl ImgCatCommand {
     fn compute_image_cell_dimensions(
         &self,
@@ -323,8 +356,8 @@ impl ImgCatCommand {
     ) -> (usize, usize) {
         let physical_cols = term_size.cols;
         let physical_rows = term_size.rows;
-        let cell_pixel_width = term_size.xpixel;
-        let cell_pixel_height = term_size.ypixel;
+        let cell_pixel_width = term_size.xpixel.max(1);
+        let cell_pixel_height = term_size.ypixel.max(1);
         let pixel_width = cell_pixel_width * physical_cols;
         let pixel_height = cell_pixel_height * physical_rows;
 
@@ -498,7 +531,25 @@ impl ImgCatCommand {
     }
 
     fn run(&self) -> anyhow::Result<()> {
+        if self.preview {
+            return image_preview::run(self);
+        }
+        let mode = std::env::var("REX_IMAGE_MODE").unwrap_or_default();
+        let link = self.on_demand || mode == "on-demand";
+        let omit_pixels = link || mode == "off";
+        let mut uri = None;
+        if link {
+            let path = self.file_name.as_ref().context("on-demand images require a file path")?;
+            let path = std::path::absolute(path)?;
+            let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+            anyhow::ensure!(matches!(ext.as_str(), "png"|"jpg"|"jpeg"|"gif"|"webp"|"bmp"|"tif"|"tiff"|"ico"),
+                "unsupported image preview extension");
+            anyhow::ensure!(path.is_file() && path.metadata()?.len() <= 64 * 1024 * 1024,
+                "preview requires a regular file up to 64 MiB");
+            uri = Some(url::Url::from_file_path(path).map_err(|_|anyhow!("invalid image path"))?);
+        }
         let (data, image_info) = self.get_image_data()?;
+
 
         let caps = Capabilities::new_from_env()?;
         let mut term = termwiz::terminal::new_terminal(caps)?;
@@ -513,7 +564,7 @@ impl ImgCatCommand {
         let term_size = probe.screen_size()?;
 
         let is_tmux = xt_version.is_tmux();
-        let kitty = self.kitty || std::env::var_os("REX_BLOCK_ID").is_some()
+        let kitty = omit_pixels || self.kitty || std::env::var_os("REX_BLOCK_ID").is_some()
             || std::env::var_os("WEZTERM_REX").is_some()
             || xt_version.full_version().to_ascii_lowercase().contains("ghostty");
 
@@ -563,8 +614,18 @@ impl ImgCatCommand {
             }])?;
         }
 
-        if kitty {
-            use base64::Engine;
+        if omit_pixels {
+            // A fixed label avoids printing untrusted path characters. The
+            // common cursor movement below also applies to the blank variant.
+            if let Some(uri) = uri {
+                let label = if term_size.cols > 12 { "[View image]" } else { "+" };
+                let escape = format!("\x1b]8;;{uri}\x1b\\{label}\x1b]8;;\x1b\\");
+                if self.position.is_none() { print!("{save_cursor}"); }
+                print!("{}", self.tmux_passthru.unwrap_or_default().encode(escape));
+                if self.position.is_none() { print!("{restore_cursor}"); }
+                std::io::stdout().flush()?;
+            }
+        } else if kitty {
             // Direct, bounded chunks work through SSH and persist in Rex's
             // snapshot. Neither endpoint needs access to the other's files.
             let png = if image_info.format == image::ImageFormat::Png { data } else {
@@ -572,16 +633,7 @@ impl ImgCatCommand {
                 image::load_from_memory(&data)?.write_to(&mut std::io::Cursor::new(&mut png),image::ImageFormat::Png)?;
                 png
             };
-            let encoded=base64::engine::general_purpose::STANDARD.encode(png);
-            let chunks=encoded.as_bytes().chunks(4096);let count=chunks.len();
-            for (i,chunk) in chunks.enumerate() {
-                let more=usize::from(i+1<count);
-                let header=if i==0 {format!("a=T,f=100,t=d,q=2,C=1,c={},r={},m={more}",image_dims.0.max(1),image_dims.1.max(1))}
-                    else {format!("m={more}")};
-                let sequence=format!("\x1b_G{header};{}\x1b\\",std::str::from_utf8(chunk)?);
-                print!("{}",self.tmux_passthru.unwrap_or_default().encode(sequence));
-            }
-            std::io::stdout().flush()?;
+            write_kitty_image(&png, image_dims, self.tmux_passthru.unwrap_or_default())?;
             // The common explicit movement below reserves exactly the image
             // rows, with no extra newline from the transport encoding.
         } else {

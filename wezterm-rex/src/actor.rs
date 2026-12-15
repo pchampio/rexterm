@@ -30,6 +30,9 @@ pub struct Actor {
     desired_size: Arc<Mutex<Option<TerminalSize>>>,
     _lifetime: flume::Sender<()>,
     activate: flume::Sender<()>,
+    // A speculative screen must never replace a terminal that started its live stream.
+    started: Arc<std::sync::atomic::AtomicBool>,
+    primed: Arc<std::sync::atomic::AtomicBool>,
     /// A terminal of a session that the GUI left: the server closed its data
     /// channel, and it does not try again until `park(false)` wakes it.
     parked: Arc<std::sync::atomic::AtomicBool>,
@@ -76,7 +79,38 @@ impl Actor {
                        notify: impl Fn(Event) + Send + Sync + 'static, wait_ready: bool) -> Result<Self> {
         Self::start_with_config_deferred(endpoint,client,session,block,config,notify,wait_ready,false).await
     }
-    pub fn activate(&self) {self.activate.try_send(()).ok();}
+    pub fn activate(&self) {
+        if !self.started.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            self.activate.try_send(()).ok();
+        }
+    }
+    pub fn needs_screen(&self) -> bool {
+        !self.started.load(std::sync::atomic::Ordering::Acquire)
+            && !self.primed.load(std::sync::atomic::Ordering::Acquire)
+    }
+    /// Fetch just the initial viewport, without activating the actor, changing
+    /// the remote theme or subscribing to the pane's continuing output.
+    pub async fn prime_screen(&self, endpoint: &str, client: &Client, session: &str, block: &str) -> Result<()> {
+        let (mut ws, _) = open_stream(endpoint, client, session, block).await?;
+        let mut decoder = SnapshotBuffer::default();
+        let mut received = 0;
+        while self.needs_screen() {
+            let bytes = wire::next_binary(&mut ws).await?;
+            received += bytes.len();
+            anyhow::ensure!(received <= 8 * 1024 * 1024, "Rex preview exceeds 8 MiB");
+            let complete = decoder.push(&bytes)?;
+            if let Some(screen) = decoder.take_ready().or_else(|| complete.map(|(t, _)| t)) {
+                let size = self.desired_size.lock().unwrap();
+                let mut term = self.terminal.lock().unwrap();
+                if !self.needs_screen() { break; }
+                crate::restore::restore(screen, &mut term)?;
+                if let Some(size) = *size { term.preview_resize(size); }
+                self.primed.store(true, std::sync::atomic::Ordering::Release);
+                break;
+            }
+        }
+        Ok(())
+    }
     /// Park (no reconnect attempts) or wake: a woken terminal reconnects at once.
     pub fn park(&self, parked: bool) {
         self.parked.store(parked, std::sync::atomic::Ordering::Relaxed);
@@ -104,7 +138,7 @@ impl Actor {
         let (parked_loop, wake_loop) = (parked.clone(), wake.clone());
         std::thread::Builder::new().name("rex-terminal".into()).spawn(move || {
             let result = (|| -> Result<()> {
-                tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+                crate::stream::runtime()?.block_on(async {
                     tokio::select! { _=closed.recv_async()=>return Ok(()), _=activated.recv_async()=>{} }
                     notify(Event::Activated);
                     // The screen shows at READY, before the history arrives.
@@ -113,11 +147,15 @@ impl Actor {
                         publish(&term, &shared); notify(Event::Updated);
                         ready_tx.try_send(Ok(())).ok();
                     };
-                    let (mut ws, mut welcome, mut offset, mut parser, pending) = fresh(&endpoint, &client, &session, &block, &term, &*notify, &mut shown).await?;
+                    let (ws, mut welcome, mut offset, mut parser, pending) = fresh(&endpoint, &client, &session, &block, &term, &*notify, &mut shown).await?;
+                    let mut reader = crate::stream::Reader::start(ws);
                     shown();
                     // The history of a long scrollback takes a while to
                     // build: on its own thread, while the output goes on.
                     let mut history=pending.map(|pending|build_history(pending,&term));
+                    let mut last_update = std::time::Instant::now();
+                    let timing = std::env::var_os("WEZTERM_REX_TIMING").is_some();
+                    let mut stats = crate::stream::Stats::default();
                     let mut hold_timer=tokio::time::interval(Duration::from_millis(50));
                     loop {
                         tokio::select! {
@@ -140,11 +178,22 @@ impl Actor {
                                 if changed {publish(&term,&shared);notify(Event::Updated);}
                             },
                             _=closed.recv_async() => return Ok(()),
-                            result=wire::next_binary(&mut ws) => match result {
-                                Ok(bytes) => {
-                                    offset += bytes.len() as u64;
-                                    feed(&term, &mut parser, &bytes, &*notify, Some(&resize_target))?;
-                                    publish(&term, &shared); notify(Event::Updated);
+                            result=reader.recv() => match result {
+                                Ok(batch) => {
+                                    let start = timing.then(std::time::Instant::now);
+                                    feed_batch(&term, &mut parser, batch.slices(), &*notify, Some(&resize_target))?;
+                                    offset += batch.len as u64;
+                                    let queued = reader.buffered();
+                                    if let Some(start) = start {
+                                        stats.record(&block, start, batch.len, queued);
+                                    }
+                                    // Always publish the trailing frame immediately. A busy
+                                    // parser need not wake the window once per network read.
+                                    if !queued || last_update.elapsed() >= Duration::from_millis(4) {
+                                        publish(&term, &shared);
+                                        notify(Event::Updated);
+                                        last_update = std::time::Instant::now();
+                                    }
                                 },
                                 Err(error) => {
                                     { let mut f=shared.lock().unwrap(); f.connected=false; f.error=Some(error.to_string()); }
@@ -181,7 +230,7 @@ impl Actor {
                                         _=closed.recv_async()=>return Ok(()),
                                         result=reconnect=>result?,
                                     };
-                                    ws=socket; welcome=w;
+                                    reader=crate::stream::Reader::start(socket); welcome=w;
                                     if let Some((received,p,pending))=fresh {
                                         // A fresh snapshot has its own history: not the one being built.
                                         offset=received;parser=p;
@@ -202,7 +251,9 @@ impl Actor {
             }
         })?;
         if wait_ready {ready_rx.recv_async().await??;}
-        Ok(Self { frame, terminal, desired_size, _lifetime: lifetime, activate, parked, wake })
+        Ok(Self { frame, terminal, desired_size, _lifetime: lifetime, activate, parked, wake,
+            started: Arc::new(std::sync::atomic::AtomicBool::new(!deferred || wait_ready)),
+            primed: Arc::new(std::sync::atomic::AtomicBool::new(false)) })
     }
     pub fn lines(&self, range: Range<isize>) -> (isize, Vec<Line>) {
         self.activate();
@@ -218,78 +269,141 @@ fn publish(term: &Mutex<Terminal>, shared: &Mutex<Frame>) {
         total:s.scrollback_rows(),cols:s.physical_cols,rows:s.physical_rows,connected:true,error:None,
     };
 }
-fn feed(term: &Mutex<Terminal>, parser: &mut wire::ApcParser, bytes: &[u8], notify: &dyn Fn(Event), desired: Option<&Mutex<Option<TerminalSize>>>) -> Result<()> {
+fn feed(
+    term: &Mutex<Terminal>,
+    parser: &mut wire::ApcParser,
+    bytes: &[u8],
+    notify: &dyn Fn(Event),
+    desired: Option<&Mutex<Option<TerminalSize>>>,
+) -> Result<()> {
+    feed_batch(term, parser, std::iter::once(bytes), notify, desired)
+}
+
+fn feed_batch<'a>(
+    term: &Mutex<Terminal>,
+    parser: &mut wire::ApcParser,
+    frames: impl Iterator<Item = &'a [u8]>,
+    notify: &dyn Fn(Event),
+    desired: Option<&Mutex<Option<TerminalSize>>>,
+) -> Result<()> {
     // Hold both locks across parsing and projection so painting never sees a
     // transient old geometry, and resize_local cannot race a pending redraw.
-    let mut target=desired.map(|target|target.lock().unwrap());
-    let mut t=term.lock().unwrap();
+    let mut target = desired.map(|target| target.lock().unwrap());
+    let mut t = term.lock().unwrap();
     t.cancel_resize_preview();
-    for part in parser.feed(bytes)? {
-        match part {
-            wire::Part::Output(bytes) => {
-                t.advance_bytes(&bytes);
-
-            },
-            wire::Part::Metadata(value) => {
-                {
-                    if value["type"]=="resize" {
-                        let mut size=t.get_size();
-                        size.cols=value["cols"].as_u64().context("cols")? as usize;
-                        size.rows=value["rows"].as_u64().context("rows")? as usize;
-                        size.pixel_width=size.cols*value["cell_width_px"].as_u64().unwrap_or(0) as usize;
-                        size.pixel_height=size.rows*value["cell_height_px"].as_u64().unwrap_or(0) as usize;
-                        t.resize(size);
-                        if target.as_ref().and_then(|target|**target).is_some_and(|expected|expected.cols==size.cols && expected.rows==size.rows) {
-                            if let Some(target)=target.as_mut() {**target=None;}
-                        }
-                    }
-                    if value["type"]=="theme" {
-                        let rgb=|v:&Value|v.as_str().and_then(|s|s.parse::<termwiz::color::SrgbaTuple>().ok());
-                        let palette=t.palette_mut();
-                        if let Some(c)=rgb(&value["foreground"]) {palette.foreground=c;}
-                        if let Some(c)=rgb(&value["background"]) {palette.background=c;}
-                        if let Some(c)=rgb(&value["cursor"]) {palette.cursor_bg=c;palette.cursor_border=c;}
-                        for entry in value["palette"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-                            if let Some((i,c))=entry.split_once('=') {
-                                if let (Ok(i),Ok(c))=(i.parse::<u8>(),c.parse::<termwiz::color::SrgbaTuple>()) {palette.colors.0[i as usize]=c;}
+    for bytes in frames {
+        parser.visit(bytes, |part| {
+            match part {
+                wire::BorrowedPart::Output(bytes) => {
+                    t.advance_bytes(bytes);
+                }
+                wire::BorrowedPart::Metadata(value) => {
+                    {
+                        if value["type"] == "resize" {
+                            let mut size = t.get_size();
+                            size.cols = value["cols"].as_u64().context("cols")? as usize;
+                            size.rows = value["rows"].as_u64().context("rows")? as usize;
+                            size.pixel_width =
+                                size.cols * value["cell_width_px"].as_u64().unwrap_or(0) as usize;
+                            size.pixel_height =
+                                size.rows * value["cell_height_px"].as_u64().unwrap_or(0) as usize;
+                            t.resize(size);
+                            if target
+                                .as_ref()
+                                .and_then(|target| **target)
+                                .is_some_and(|expected| {
+                                    expected.cols == size.cols && expected.rows == size.rows
+                                })
+                            {
+                                if let Some(target) = target.as_mut() {
+                                    **target = None;
+                                }
                             }
                         }
-                        t.make_all_lines_dirty();
+                        if value["type"] == "theme" {
+                            let rgb = |v: &Value| {
+                                v.as_str()
+                                    .and_then(|s| s.parse::<termwiz::color::SrgbaTuple>().ok())
+                            };
+                            let palette = t.palette_mut();
+                            if let Some(c) = rgb(&value["foreground"]) {
+                                palette.foreground = c;
+                            }
+                            if let Some(c) = rgb(&value["background"]) {
+                                palette.background = c;
+                            }
+                            if let Some(c) = rgb(&value["cursor"]) {
+                                palette.cursor_bg = c;
+                                palette.cursor_border = c;
+                            }
+                            for entry in value["palette"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(Value::as_str)
+                            {
+                                if let Some((i, c)) = entry.split_once('=') {
+                                    if let (Ok(i), Ok(c)) =
+                                        (i.parse::<u8>(), c.parse::<termwiz::color::SrgbaTuple>())
+                                    {
+                                        palette.colors.0[i as usize] = c;
+                                    }
+                                }
+                            }
+                            t.make_all_lines_dirty();
+                        }
                     }
+                    notify(Event::Metadata(value));
                 }
-                notify(Event::Metadata(value));
             }
-        }
+            Ok(())
+        })?;
     }
-    if let Some(size)=target.as_ref().and_then(|target|**target) {t.preview_resize(size);}
+    if let Some(size) = target.as_ref().and_then(|target| **target) {
+        t.preview_resize(size);
+    }
     Ok(())
 }
+
 type Built = crate::restore::Moved<Result<crate::restore::History>>;
 /// Build the history of a snapshot whose screen shows, on its own thread.
-fn build_history(snapshot: ghostty_vt::Terminal, term: &Mutex<Terminal>) -> flume::Receiver<Built> {
-    let (config,size)={let t=term.lock().unwrap();(t.get_config(),t.get_size())};
+struct PendingHistory {
+    snapshot: ghostty_vt::Terminal,
+    size: TerminalSize,
+    already_shown: usize,
+}
+
+fn build_history(pending: PendingHistory, term: &Mutex<Terminal>) -> flume::Receiver<Built> {
+    let PendingHistory {snapshot, size, already_shown} = pending;
+    let config=term.lock().unwrap().get_config();
     let (tx,rx)=flume::bounded(1);
     let job=crate::restore::Moved((snapshot,config));
     std::thread::Builder::new().name("rex-history".into()).spawn(move || {
         let (snapshot,config)=job.into_inner();
-        tx.send(crate::restore::Moved(crate::restore::history(snapshot,config,size))).ok();
+        tx.send(crate::restore::Moved(crate::restore::history(snapshot,config,size).map(|h|h.exclude_ready_history(already_shown)))).ok();
     }).ok();
     rx
 }
+async fn open_stream(endpoint: &str, client: &Client, session: &str, block: &str)
+    -> Result<(transport::Socket, wire::Welcome)> {
+    let (ticket,mut ws)=tokio::try_join!(
+        client.call("data.connect",json!({"session_id":session,"block_id":block,"data_ref_id":"terminal","subprotocol":wire::PROTOCOL})),
+        transport::socket(endpoint,"/api/data",wire::PROTOCOL)
+    )?;
+    let welcome=wire::handshake(&mut ws,ticket["ticket"].as_str().context("missing data ticket")?).await?;
+    Ok((ws,welcome))
+}
+
 /// Open the block's data stream and load its snapshot into `terminal`. A
 /// snapshot whose screen showed early comes back unmerged: the caller builds
 /// its history on another thread while the live output goes on (typing
 /// shows at once), then prepends it.
 async fn fresh(endpoint:&str, client:&Client, session:&str, block:&str, terminal:&Mutex<Terminal>, notify:&dyn Fn(Event),
     shown:&mut dyn FnMut())
-    -> Result<(transport::Socket, wire::Welcome, u64, wire::ApcParser, Option<ghostty_vt::Terminal>)> {
-    let (ticket,mut ws)=tokio::try_join!(
-        client.call("data.connect",json!({"session_id":session,"block_id":block,"data_ref_id":"terminal","subprotocol":wire::PROTOCOL})),
-        transport::socket(endpoint,"/api/data",wire::PROTOCOL)
-    )?;
-    let welcome=wire::handshake(&mut ws,ticket["ticket"].as_str().context("missing data ticket")?).await?;
+    -> Result<(transport::Socket, wire::Welcome, u64, wire::ApcParser, Option<PendingHistory>)> {
+    let (mut ws, welcome) = open_stream(endpoint, client, session, block).await?;
     let mut offset=0;let mut decoder=SnapshotBuffer::default();let mut parser=wire::ApcParser::new(welcome.nonce);
-    let mut shown_early=false;
+    let mut ready_screen=None;
     // WEZTERM_REX_TIMING=1: how long each part of the load takes, on stderr.
     let timing=std::env::var_os("WEZTERM_REX_TIMING").is_some();let start=std::time::Instant::now();
     loop {
@@ -298,12 +412,22 @@ async fn fresh(endpoint:&str, client:&Client, session:&str, block:&str, terminal
         let complete=decoder.push(&bytes)?;
         let early=decoder.take_ready().is_some_and(|screen|{
             // A screen that cannot be shown early still comes with the rest.
-            crate::restore::restore(screen,&mut terminal.lock().unwrap()).is_ok()
+            let mut t = terminal.lock().unwrap();
+            if crate::restore::restore(screen,&mut t).is_err() { return false; }
+            // READY includes the active page, which may extend above the
+            // viewport. Count its history before applying live bytes or a
+            // local preview resize. The complete snapshot includes it too.
+            let size = t.get_size();
+            let extra = t.primary_screen().scrollback_rows().saturating_sub(size.rows);
+            ready_screen = Some((size,extra));
+            true
         });
-        if early {shown_early=true;shown();if timing {eprintln!("rex-timing {block}: screen after {:?}, {offset} bytes",start.elapsed());}}
+        if early {shown();if timing {eprintln!("rex-timing {block}: screen after {:?}, {offset} bytes",start.elapsed());}}
         if let Some((snapshot,tail))=complete {
             if timing {eprintln!("rex-timing {block}: snapshot after {:?}, {offset} bytes",start.elapsed());}
-            let pending=if shown_early {Some(snapshot)} else {
+            let pending=if let Some((size,already_shown))=ready_screen {
+                Some(PendingHistory {snapshot, size, already_shown})
+            } else {
                 crate::restore::restore(snapshot,&mut terminal.lock().unwrap())?;None
             };
             feed(terminal,&mut parser,&tail,notify,None)?;
@@ -322,6 +446,30 @@ mod resize_tests {
     }
     fn text(t:&Terminal)->Vec<String> {
         t.screen().lines_in_phys_range(0..t.screen().scrollback_rows()).iter().map(|l|l.as_str().into_owned()).collect()
+    }
+    #[test]
+    fn middle_cell_survives_preview_and_repeated_rewraps() {
+        let mut t = terminal();
+        let line = format!("{}X{}\r\n", "a".repeat(180), "b".repeat(90));
+        t.advance_bytes(line.as_bytes());
+        for _ in 0..15 { t.advance_bytes(b"next\r\n"); }
+        // 40 columns, 8 rows, and viewport origin 0. X is at (20, 4).
+        t.screen_mut().track_reading_position(0);
+        let check = |t: &Terminal| {
+            let row = t.screen().reading_row().unwrap();
+            let phys = t.screen().stable_row_to_phys(row).unwrap();
+            assert!(text(t)[phys].contains('X'));
+        };
+        check(&t);
+        for cols in [17, 74, 13, 40] {
+            let size = TerminalSize { cols, rows: 10, pixel_width: cols*8, pixel_height: 160, dpi: 96 };
+            t.preview_resize(size);
+            check(&t);
+            t.cancel_resize_preview();
+            check(&t);
+            t.resize(size);
+            check(&t);
+        }
     }
     #[test]
     fn local_resize_does_not_reinterpret_inflight_shell_redraw() {

@@ -11,8 +11,13 @@ remote_config=''
 editor_args=(--skip-editor)
 auto_attach=false
 standalone=false
+command_args=()
 while (($#)); do
   case "$1" in
+    -e|--exec|--)
+      shift
+      (($#)) || { echo 'Missing program after --exec' >&2; exit 2; }
+      command_args=(-- "$@"); break;;
     --attach) auto_attach=true; shift;;
     --install-editor) editor_args=(); shift;;
     --standalone) standalone=true; editor_args=(--skip-editor); shift;;
@@ -28,6 +33,7 @@ while (($#)); do
       cat <<'HELP'
 Usage: wezterm-rex [--standalone] [--session NAME] [--endpoint unix:///path|https://host]
        wezterm-rex --ssh HOST [--remote-socket /path] [--ssh-config FILE] [--session NAME]
+       wezterm-rex -e PROGRAM [ARG ...]
 
 Starts normal WezTerm with your existing profile and Rex support. No server is
 started until you run rex-attach in its shell (also works after SSH).
@@ -55,7 +61,11 @@ if ! $auto_attach && [[ -z $endpoint && -z $ssh_host ]]; then
     python3 "$root/scripts/install-rex-companion.py" --endpoint unix:///unused --editor-only >/dev/null
   fi
   unset REX_ENDPOINT TMUX TMUX_PANE WEZTERM_UNIX_SOCKET
-  exec "$root/runtime-rex/bin/wezterm" --config-file "$root/config/wezterm-rex.lua" start --always-new-process
+  exec "$root/runtime-rex/bin/wezterm" --config-file "$root/config/wezterm-rex.lua" start --always-new-process "${command_args[@]}"
+fi
+if ((${#command_args[@]})); then
+  echo '--exec starts a local program and cannot be combined with session attachment' >&2
+  exit 2
 fi
 run_dir=${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}/wezterm-rex-$(id -u)}/wezterm-rex
 state_dir=${XDG_DATA_HOME:-$HOME/.local/share}/wezterm/rex

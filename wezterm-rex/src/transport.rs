@@ -11,11 +11,10 @@ use tokio_tungstenite::{
     tungstenite::{Message, client::IntoClientRequest},
 };
 
-/// The newest Rex API revision this client speaks. Revisions 15 to 19 add
-/// methods and events (ports_changed, event_dropped, download_begin, prompts)
-/// and change no shape that this client reads. From 17 on, the server asks
-/// every app to show rex.ui prompts: the control loop declines them.
-pub const API_REVISION: u64 = 19;
+/// Maximum tested control schema. Each successful hello selects the
+/// actual revision, including when a reconnect reaches an older daemon.
+pub const API_REVISION: u64 = 46;
+const MIN_REVISION: u64 = 10;
 
 #[derive(Debug)]
 pub struct RpcError(pub Value);
@@ -98,14 +97,119 @@ struct Request {
     reply: flume::Sender<Result<Reply>>,
 }
 struct Pending {
-    reply: flume::Sender<Result<Reply>>,
+    replies: Vec<flume::Sender<Result<Reply>>>,
     deadline: Instant,
 }
+impl Pending {
+    fn fail(&self, message: &str) {
+        for tx in &self.replies {
+            let _ = tx.send(Err(anyhow::anyhow!("{message}")));
+        }
+    }
+}
+
+// Only replace adjacent absolute state for the same target. Clicks, drags
+// with different buttons, focus changes, relative movement and keys are barriers.
+fn replaces(old: &Request, new: &Request) -> bool {
+    let (a, b) = (&old.payload, &new.payload);
+    if old.method != new.method
+        || a["session_id"] != b["session_id"]
+        || !a["block_id"].is_string()
+        || a["block_id"] != b["block_id"]
+    {
+        return false;
+    }
+    match old.method.as_str() {
+        "com.superlogical.terminal.resize" => true,
+        "block.event" => {
+            let (x, y) = (&a["event"], &b["event"]);
+            x["type"] == "mouse"
+                && y["type"] == "mouse"
+                && x["payload"]["action"] == "motion"
+                && y["payload"]["action"] == "motion"
+                && x["payload"]["button"] == y["payload"]["button"]
+                && x["payload"]["mods"] == y["payload"]["mods"]
+        }
+        _ => false,
+    }
+}
+
+fn prepare_creation(api: u64, method: &str, payload: &mut Value) -> Result<()> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    if api >= 26
+        && matches!(
+            method,
+            "session.create"
+                | "session.new_window"
+                | "session.new_split"
+                | "session.new_layer"
+                | "session.new_block"
+        )
+        && payload.is_object()
+        && payload.get("idempotency_key").is_none()
+    {
+        let mut bytes = [0; 16];
+        SystemRandom::new()
+            .fill(&mut bytes)
+            .map_err(|_| anyhow::anyhow!("Rex request id"))?;
+        payload["idempotency_key"] = json!(format!("{:032x}", u128::from_le_bytes(bytes)));
+    }
+    Ok(())
+}
+
+async fn send_batch(
+    ws: &mut Socket,
+    first: Request,
+    rx: &flume::Receiver<Request>,
+    pending: &mut HashMap<String, Pending>,
+    next_id: &mut u64,
+    api: u64,
+    max_message: usize,
+) -> Result<()> {
+    // Don't wait to fill a batch. Preserve one FIFO of JSON messages and
+    // individual response IDs, with one flush for an already queued burst.
+    let mut batch: Vec<(Request, Pending)> = Vec::new();
+    for request in std::iter::once(first)
+        .chain(rx.try_iter())
+        .take((256 - pending.len()).min(32))
+    {
+        if let Some((prev, waiters)) = batch.last_mut() {
+            if replaces(prev, &request) {
+                prev.payload = request.payload;
+                waiters.replies.push(request.reply);
+                continue;
+            }
+        }
+        let waiters = Pending {
+            replies: vec![request.reply.clone()],
+            deadline: Instant::now() + Duration::from_secs(10),
+        };
+        batch.push((request, waiters));
+    }
+    for (mut request, waiters) in batch {
+        *next_id += 1;
+        let id = next_id.to_string();
+        prepare_creation(api, &request.method, &mut request.payload)?;
+        let text =
+            json!({"type":"request","id":id,"method":request.method,"payload":request.payload})
+                .to_string();
+        if text.len() > max_message {
+            waiters.fail("Rex request exceeds negotiated message limit");
+            continue;
+        }
+        pending.insert(id, waiters);
+        ws.feed(Message::text(text)).await?;
+    }
+    ws.flush().await?;
+    Ok(())
+}
+
 /// The events of a control connection, as Client::connect returns them.
 pub type Events = flume::Receiver<Value>;
 #[derive(Clone)]
 pub struct Client {
     requests: flume::Sender<Request>,
+    revision: std::sync::Arc<std::sync::atomic::AtomicU64>,
     identity: std::sync::Arc<std::sync::Mutex<String>>,
     connected: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
@@ -117,6 +221,8 @@ impl Client {
         let (ready_tx, ready_rx) = flume::bounded(1);
         let connected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let online = connected.clone();
+        let revision = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let negotiated = revision.clone();
         let identity = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
         let id = identity.clone();
         std::thread::Builder::new().name("rex-control".into()).spawn(move || {
@@ -136,6 +242,8 @@ impl Client {
                                 tokio::time::sleep(Duration::from_millis(500)).await;continue
                             }
                         };
+                        let api = welcome["api_revision"].as_u64().context("missing API revision")?;
+                        negotiated.store(api, std::sync::atomic::Ordering::Release);
                         *id.lock().unwrap()=welcome["client"]["id"].as_str().unwrap_or("").to_owned();
                         token=welcome["client"]["reconnect_token"].as_str().map(str::to_owned);
                         let max_message=welcome["limits"]["max_message_bytes"].as_u64().context("missing Rex message limit")? as usize;
@@ -148,17 +256,14 @@ impl Client {
                             loop {tokio::select! {
                                 _=expiry.tick()=>{
                                     pending.retain(|_,p|{
-                                        if Instant::now()>=p.deadline {p.reply.send(Err(anyhow::anyhow!("Rex request timed out; outcome unknown, not retried"))).ok();false}
-                                        else {!p.reply.is_disconnected()}
+                                        if Instant::now()>=p.deadline {p.fail("Rex request timed out; outcome unknown, not retried");false}
+                                        else {p.replies.iter().any(|r|!r.is_disconnected())}
                                     });
                                 },
                                 request=rx.recv_async(), if pending.len()<256=>{
                                     let Ok(request)=request else{return Ok(())};
-                                    next_id+=1;let id=next_id.to_string();
-                                    let text=json!({"type":"request","id":id,"method":request.method,"payload":request.payload}).to_string();
-                                    if text.len()>max_message {request.reply.send(Err(anyhow::anyhow!("Rex request exceeds negotiated message limit"))).ok();continue}
-                                    pending.insert(id,Pending{reply:request.reply,deadline:Instant::now()+Duration::from_secs(10)});
-                                    tokio::time::timeout(Duration::from_secs(10),ws.send(Message::text(text))).await??;
+                                    tokio::time::timeout(Duration::from_secs(10),
+                                        send_batch(&mut ws,request,&rx,&mut pending,&mut next_id,api,max_message)).await??;
                                 },
                                 message=ws.next()=>match message.context("Rex disconnected")?? {
                                     Message::Text(text)=>{
@@ -167,7 +272,10 @@ impl Client {
                                             if let Some(p)=value["id"].as_str().and_then(|id|pending.remove(id)) {
                                                 let result=if value.get("error").is_some_and(|e|!e.is_null()){Err(anyhow::Error::new(RpcError(value["error"].clone())))}
                                                 else {Ok(Reply{payload:value["payload"].clone(),seq:value["seq"].as_u64().context("Rex reply missing sequence")?})};
-                                                p.reply.send(result).ok();
+                                                for tx in p.replies.iter().skip(1) {
+                                                    let _ = tx.send(result.as_ref().cloned().map_err(|e|anyhow::anyhow!("{e}")));
+                                                }
+                                                p.replies[0].send(result).ok();
                                             }
                                         } else if value["type"]=="event" {
                                             // A prompt (rex.ui) or a call on another server: this
@@ -191,7 +299,7 @@ impl Client {
                             }}
                         }.await;
                         online.store(false,std::sync::atomic::Ordering::Release);
-                        for (_,p) in pending {p.reply.send(Err(anyhow::anyhow!("Rex disconnected; request outcome unknown, not retried"))).ok();}
+                        for (_,p) in pending {p.fail("Rex disconnected; request outcome unknown, not retried");}
                         // Nothing queued before a disconnect is replayed after it.
                         for r in rx.try_iter(){r.reply.send(Err(anyhow::anyhow!("Rex disconnected before request was sent"))).ok();}
                         if served.is_ok() || rx.is_disconnected() || events_tx.is_disconnected(){return Ok(())}
@@ -207,11 +315,15 @@ impl Client {
         Ok((
             Self {
                 requests: tx,
+                revision,
                 identity,
                 connected,
             },
             events_rx,
         ))
+    }
+    pub fn api_revision(&self) -> u64 {
+        self.revision.load(std::sync::atomic::Ordering::Acquire)
     }
     pub fn id(&self) -> String { self.identity.lock().unwrap().clone() }
     pub fn is_connected(&self) -> bool {
@@ -269,7 +381,7 @@ impl Client {
 
 async fn hello(endpoint: &str, token: Option<&str>) -> Result<(Socket, Value)> {
     let mut ws = socket(endpoint, "/api/control", "rex.control.v1").await?;
-    let mut hello = json!({"type":"hello","api_revision":API_REVISION,"api_min_revision":10,"client":{"kind":"app","platform":"linux","name":"WezTerm Rex"}});
+    let mut hello = json!({"type":"hello","api_revision":API_REVISION,"api_min_revision":MIN_REVISION,"client":{"kind":"app","platform":"linux","name":"WezTerm Rex"}});
     if let Some(token) = token {
         hello["reconnect_token"] = json!(token);
     }
@@ -287,7 +399,7 @@ async fn hello(endpoint: &str, token: Option<&str>) -> Result<(Socket, Value)> {
         .as_u64()
         .context("missing negotiated API revision")?;
     ensure!(
-        (10..=API_REVISION).contains(&revision),
+        (MIN_REVISION..=API_REVISION).contains(&revision),
         "unsupported Rex API revision {revision}"
     );
     Ok((ws, welcome))
@@ -357,5 +469,39 @@ mod chunk_tests {
         let text = "\n".repeat(10);
         let pieces = json_text_chunks(&text, 8);
         assert_eq!(pieces, vec!["\n\n\n\n", "\n\n\n\n", "\n\n"]);
+    }
+}
+
+#[cfg(test)]
+mod burst_tests {
+    use super::*;
+
+    #[test]
+    fn creation_keys_use_negotiated_schema_and_respect_callers() {
+        let mut payload = json!({});
+        prepare_creation(19, "session.create", &mut payload).unwrap();
+        prepare_creation(46, "block.event", &mut payload).unwrap();
+        assert_eq!(payload, json!({}));
+        prepare_creation(26, "session.new_split", &mut payload).unwrap();
+        let key = payload["idempotency_key"].as_str().unwrap().to_string();
+        prepare_creation(46, "session.new_split", &mut payload).unwrap();
+        assert_eq!(payload["idempotency_key"], key);
+        let mut other = json!({});
+        prepare_creation(46, "session.new_split", &mut other).unwrap();
+        assert_ne!(other["idempotency_key"], key);
+    }
+
+    #[test]
+    fn only_adjacent_absolute_state_is_replaceable() {
+        let req = |block, kind, action, button| Request {
+            method: "block.event".into(), reply: flume::bounded(1).0,
+            payload: json!({"session_id":"s","block_id":block,"event":{"type":kind,"payload":{"action":action,"button":button}}}),
+        };
+        let motion = req("a","mouse","motion","none");
+        assert!(replaces(&motion, &motion));
+        for other in [req("b","mouse","motion","none"),req("a","mouse","press","none"),
+            req("a","mouse","motion","left"),req("a","key","press","none"),req("a","wheel","motion","none")] {
+            assert!(!replaces(&motion,&other));
+        }
     }
 }

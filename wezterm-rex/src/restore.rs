@@ -183,6 +183,15 @@ pub fn history(mut source: Snapshot, config: Arc<dyn TerminalConfiguration>, siz
     Ok(History{lines:scratch.screen_mut().take_remote_lines(),rows:size.rows,view:source})
 }
 
+impl History {
+    /// Both decodes include the entire active page. It can contain more
+    /// than the visible rows, even when no separate history pages follow.
+    pub fn exclude_ready_history(mut self, already_shown: usize) -> Self {
+        self.rows += already_shown;
+        self
+    }
+}
+
 /// Put the history in the primary screen of `native`. Nothing reached
 /// `native` since `restore` showed the same snapshot's screen.
 #[cfg(test)]
@@ -264,15 +273,21 @@ mod tests {
     }
     #[test]
     fn history_goes_above_output_that_came_while_it_was_built() {
+        check_ready_overlap(0);
+        check_ready_overlap(11);
+        check_ready_overlap(26);
+    }
+    fn check_ready_overlap(overlap: usize) {
         // The screen shows at READY, typing and output go on, then the
         // history of the same snapshot arrives.
         let mut full=Vec::new();for i in 0..30 {full.extend(format!("ROW_{i}\r\n").as_bytes());}
         full.extend(b"PROMPT$ ");
-        let ready=snapshot(b"ROW_26\r\nROW_27\r\nROW_28\r\nROW_29\r\nPROMPT$ ");
+        let start = full.split(|&b| b == b'\n').take(26-overlap).map(|line|line.len()+1).sum::<usize>();
+        let ready=snapshot(&full[start..]);
         let mut native=native();restore(ready,&mut native).unwrap();
         native.advance_bytes(b"typed\r\nOUT_1\r\nOUT_2\r\n$ ");
         let history=history(snapshot(&full),Arc::new(Config),native.get_size()).unwrap();
-        prepend_history(history,&mut native).unwrap();
+        prepend_history(history.exclude_ready_history(overlap),&mut native).unwrap();
         let text=text(&native);
         let rows:Vec<String>=(0..30).map(|i|format!("ROW_{i}")).collect();
         let expected=format!("{}\nPROMPT$ typed\nOUT_1\nOUT_2\n$",rows.join("\n"));

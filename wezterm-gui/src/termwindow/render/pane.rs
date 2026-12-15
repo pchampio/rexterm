@@ -38,6 +38,8 @@ impl crate::TermWindow {
             return self.paint_pane_box_model(pos);
         }
 
+        let mut dims = pos.pane.get_dimensions();
+        self.recenter_scrollback(&pos.pane, dims);
         self.check_for_dirty_lines_and_invalidate_selection(&pos.pane);
         /*
         let zone = {
@@ -113,7 +115,6 @@ impl crate::TermWindow {
         let current_viewport = pos.pane.copy_mode_scroll_position()
             .map(|(position, _)| -position)
             .or_else(|| self.get_viewport(pane_id));
-        let mut dims = pos.pane.get_dimensions();
         if pos.pane.downcast_ref::<crate::overlay::CopyOverlay>().is_some() {
             log::debug!(target: "copy_scroll", "COPY_PAINTED {} {}", pane_id, current_viewport.unwrap_or(dims.physical_top));
         }

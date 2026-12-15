@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Install the Linux x86-64 server tested with this client, next to the GUI.
+# Existing sessions continue on their original server until it exits.
+set -euo pipefail
+bundle=$(cd -- "$(dirname -- "$0")/.." && pwd)
+target=${1:-"$bundle/runtime-rex/bin/rex"}
+commit=19556c8da3e262ff6f7f0b287ab32216d1a243da
+sha256=f104d9ef63307f4343eebcdf66de904e6da0d6314b6c1b93390eea0ce13602aa
+if [[ $(uname -sm) != 'Linux x86_64' ]]; then
+  echo 'The pinned server build requires Linux x86-64.' >&2
+  exit 1
+fi
+if [[ -L $target || -d $target ]]; then
+  echo "Refusing to replace a symlink or directory at $target" >&2
+  exit 1
+fi
+mkdir -p -- "$(dirname -- "$target")"
+stage=$(mktemp -d -- "$(dirname -- "$target")/.rex-XXXXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+curl -fsSL --proto '=https' --retry 2 -o "$stage/rex.tar.gz" \
+  "https://blob.superlogical.com/download/rex/snapshot/$commit/rex-linux-amd64.tar.gz"
+printf '%s  %s\n' "$sha256" "$stage/rex.tar.gz" | sha256sum --check -
+tar -xOzf "$stage/rex.tar.gz" rex > "$stage/rex"
+chmod 755 "$stage/rex"
+"$stage/rex" version
+mv -fT -- "$stage/rex" "$target"

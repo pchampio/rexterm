@@ -6,6 +6,33 @@ function M.message(wezterm,window,text)
   wezterm.GLOBAL.rex_messages=all
   if window.set_status_message then window:set_status_message(wezterm.format{{Background={Color='#eee8d5'}},{Foreground={Color='#586e75'}},{Text=' '..text..' '}}) end
 end
+-- Retire any older full-width flash so the right status is visible.
+function M.download_started(wezterm,window)
+  local id=tostring(window:window_id())
+  local messages=wezterm.GLOBAL.rex_messages or {}
+  messages[id]=nil
+  wezterm.GLOBAL.rex_messages=messages
+  window:set_status_message('')
+  if not window:download_progress() then
+    local downloads=wezterm.GLOBAL.rex_downloads or {}
+    downloads[id]=nil
+    wezterm.GLOBAL.rex_downloads=downloads
+  end
+end
+
+-- Completions belong to the desktop window, even if the initiating pane
+-- is no longer active. Only a click can send the local paths to a file manager.
+function M.downloaded(wezterm,window,paths)
+  local all=wezterm.GLOBAL.rex_downloads or {}
+  local id=tostring(window:window_id())
+  local previous=all[id]
+  if previous and previous.pending then
+    for _,path in ipairs(wezterm.json_parse(previous.paths)) do paths[#paths+1]=path end
+  end
+  all[id]={paths=wezterm.json_encode(paths),expires=os.time()+20,pending=window:download_progress()~=nil}
+  wezterm.GLOBAL.rex_downloads=all
+end
+
 local rank = { idle = 0, done = 1, working = 2, error = 3, blocked = 4 }
 local names = { idle = '', working = 'Working', done = 'Done', error = 'Error', blocked = 'Needs input' }
 local kinds = { permission = 'Approval', question = 'Question', auth = 'Sign-in' }
@@ -280,16 +307,23 @@ function M.apply(config, wezterm, module_dir)
   end
   -- A click on the agent button opens the panel (another click closes it);
   -- prefix l too (workflow.lua).
-  -- The right status holds two buttons: Tailscale, then the agents at the
-  -- right end. update-status keeps where each one is (cells from the right
-  -- end); a click on the Tailscale button opens prefix a T (workflow.lua).
+  -- Button positions are measured in cells from the right edge.
   wezterm.on('right-status-click',function(window,pane)
-    local ok,cell=pcall(function()return window:right_status_click()end)
-    local buttons=(wezterm.GLOBAL.rex_status_buttons or {})[tostring(window:window_id())]
-    local ts=buttons and buttons.tailscale
-    if ok and cell and ts and cell>=ts[1] and cell<=ts[2] then
+    local cell=window:right_status_click()
+    local id=tostring(window:window_id())
+    local buttons=(wezterm.GLOBAL.rex_status_buttons or {})[id] or {}
+    local function hit(range) return cell and range and cell>=range[1] and cell<=range[2] end
+    if hit(buttons.download) then
+      local all=wezterm.GLOBAL.rex_downloads or {}
+      local finished=all[id]
+      if finished and not window:download_progress() and finished.expires>os.time() then
+        window:show_in_folder(wezterm.json_parse(finished.paths))
+        all[id]=nil
+        wezterm.GLOBAL.rex_downloads=all
+      end
+    elseif hit(buttons.tailscale) then
       wezterm.emit('rex-tailscale',window,pane)
-    else
+    elseif hit(buttons.agents) then
       shell_menu(window,pane)
     end
   end)
@@ -405,6 +439,27 @@ function M.apply(config, wezterm, module_dir)
     local agents_width=0
     if #stack>0 then agents_width=(icons and icons.width(#stack) or 8)+(running>0 and #(' '..tostring(running)..' ') or 0) end
     local buttons={}
+    -- Reserve the download cells before the existing buttons, keeping
+    -- their positions stable as a transfer starts or completes.
+    local id=tostring(window:window_id())
+    local progress=window:download_progress()
+    local downloads=wezterm.GLOBAL.rex_downloads or {}
+    local done=downloads[id]
+    if done and done.expires<=os.time() and not progress then
+      downloads[id]=nil;wezterm.GLOBAL.rex_downloads=downloads;done=nil
+    end
+    local label=' ✓ Done '
+    if progress then
+      local filled=progress<0 and 0 or math.floor(progress/10)
+      local bar=progress<0 and ('░'):rep(10) or ('█'):rep(filled)..('░'):rep(10-filled)
+      items[#items+1]={Foreground={Color='#268bd2'}}
+      items[#items+1]={Text=' ↓ '..bar..(progress<0 and '  … ' or string.format(' %2d%% ',progress))}
+    elseif done then
+      items[#items+1]={Background={Color='#147d71'}}
+      items[#items+1]={Foreground={Color='#ffffff'}}
+      items[#items+1]={Text=label}
+      items[#items+1]={Background={Color=background}}
+    end
     if tailscale~='' then
       local count=tailscale:match('^%d+$') and tostring(math.min(tonumber(tailscale),999))
       local after=(count and icons) and '' or ' '..tailscale..' '
@@ -420,10 +475,14 @@ function M.apply(config, wezterm, module_dir)
       if running>0 then items[#items+1]={Foreground={Color='#586e75'}};items[#items+1]={Text=' '..tostring(running)..' '} end
       buttons.agents={0,agents_width-1}
     end
+    if done and not progress then
+      local start=buttons.tailscale and buttons.tailscale[2]+1 or agents_width
+      buttons.download={start,start+wezterm.column_width(label)-1}
+    end
     local all_buttons=wezterm.GLOBAL.rex_status_buttons or {}
     all_buttons[tostring(window:window_id())]=next(buttons) and buttons or nil
     wezterm.GLOBAL.rex_status_buttons=all_buttons
-    window:set_right_status((right~='' or #stack>0 or tailscale~='') and wezterm.format(items) or '')
+    window:set_right_status((progress or done or right~='' or #stack>0 or tailscale~='') and wezterm.format(items) or '')
   end)
   -- The name of a process. Claude Code runs a binary named after its
   -- version (~/.local/share/claude/versions/2.1.326): use the program's

@@ -105,6 +105,47 @@ impl Read for PtyFd {
     }
 }
 
+/// The mux owns the only reader. Poll the cloned master instead of
+/// changing O_NONBLOCK, which would affect the PTY writer as well.
+struct GatheringReader(PtyFd);
+
+impl Read for GatheringReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        use std::time::{Duration, Instant};
+        let mut used = self.0.read(buf)?;
+        // Match Ghostty's gather budget. A short interactive read costs
+        // exactly one blocking read. Only a bulk writer can trigger polling.
+        if used < 1024 || used == buf.len() {
+            return Ok(used);
+        }
+        let deadline = Instant::now() + Duration::from_millis(3);
+        let mut fd = libc::pollfd {
+            fd: self.0.0.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let mut spins = 0;
+        while used < buf.len() && Instant::now() < deadline {
+            let wait = if spins < 16 { 0 } else { 1 };
+            // SAFETY: fd is a single live pollfd backed by the owned master.
+            let ready = unsafe { libc::poll(&mut fd, 1, wait) };
+            if ready == 0 && wait == 0 {
+                spins += 1;
+                continue;
+            }
+            if ready <= 0 || fd.revents & libc::POLLIN == 0 {
+                break;
+            }
+            match self.0.read(&mut buf[used..]) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => used += n,
+            }
+            spins = 0;
+        }
+        Ok(used)
+    }
+}
+
 fn tty_name(fd: RawFd) -> Option<PathBuf> {
     let mut buf = vec![0 as std::ffi::c_char; 128];
 
@@ -352,6 +393,10 @@ impl MasterPty for UnixMasterPty {
     fn try_clone_reader(&self) -> Result<Box<dyn Read + Send>, Error> {
         let fd = PtyFd(self.fd.try_clone()?);
         Ok(Box::new(fd))
+    }
+
+    fn try_clone_gathering_reader(&self) -> Result<Box<dyn Read + Send>, Error> {
+        Ok(Box::new(GatheringReader(PtyFd(self.fd.try_clone()?))))
     }
 
     fn take_writer(&self) -> Result<Box<dyn Write + Send>, Error> {
