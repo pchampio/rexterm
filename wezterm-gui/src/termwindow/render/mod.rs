@@ -48,12 +48,14 @@ pub mod tab_bar;
 pub mod tab_icons;
 pub mod window_buttons;
 
-/// The data that we associate with a line; we use this to cache it shape hash
+/// Lines hold weak references to this bounded cache. Rex also retains an
+/// immutable copy so shaping and rasterization can run outside the PTY lock.
 #[derive(Debug)]
 pub struct CachedLineState {
     pub id: u64,
     pub seqno: SequenceNo,
-    pub shape_hash: [u8; 16],
+    shape_hash: std::sync::OnceLock<[u8; 16]>,
+    snapshot: Option<Line>,
 }
 
 #[derive(Debug, Hash, Clone, PartialEq, Eq)]
@@ -68,6 +70,7 @@ pub struct LineQuadCacheKey {
     pub top_pixel_y: NotNan<f32>,
     pub left_pixel_x: NotNan<f32>,
     pub phys_line_idx: usize,
+    pub cols: usize,
     pub pane_id: PaneId,
     pub pane_is_active: bool,
     /// A cursor position with the y value fixed at 0.
@@ -897,37 +900,36 @@ impl crate::TermWindow {
     }
 
     fn shape_hash_for_line(&mut self, line: &Line) -> [u8; 16] {
+        let state = self.cached_line(line, false);
+        *state.shape_hash.get_or_init(|| line.compute_shape_hash())
+    }
+
+    fn cached_line(&mut self, line: &Line, snapshot: bool) -> Arc<CachedLineState> {
         let seqno = line.current_seqno();
-        let mut id = None;
-        if let Some(cached_arc) = line.get_appdata() {
-            if let Some(line_state) = cached_arc.downcast_ref::<CachedLineState>() {
-                if line_state.seqno == seqno {
-                    // Touch the LRU
-                    self.line_state_cache.borrow_mut().get(&line_state.id);
-                    return line_state.shape_hash;
-                }
-                id.replace(line_state.id);
+        let old = line.get_appdata().and_then(|v| v.downcast::<CachedLineState>().ok());
+        if let Some(state) = &old {
+            if state.seqno == seqno && (!snapshot || state.snapshot.is_some()) {
+                self.line_state_cache.borrow_mut().get(&state.id);
+                return Arc::clone(state);
             }
         }
-
-        let id = id.unwrap_or_else(|| {
+        let id = old.map(|s| s.id).unwrap_or_else(|| {
             let id = self.next_line_state_id;
             self.next_line_state_id += 1;
             id
         });
-
-        let shape_hash = line.compute_shape_hash();
-
         let state = Arc::new(CachedLineState {
             id,
             seqno,
-            shape_hash,
+            shape_hash: Default::default(),
+            snapshot: snapshot.then(|| line.clone()),
         });
-
         line.set_appdata(Arc::clone(&state));
-
-        self.line_state_cache.borrow_mut().put(id, state);
-        shape_hash
+        if let Some(copy) = &state.snapshot {
+            copy.set_appdata(Arc::clone(&state));
+        }
+        self.line_state_cache.borrow_mut().put(id, Arc::clone(&state));
+        state
     }
 }
 

@@ -143,7 +143,7 @@ pub enum TermWindowNotif {
     SetLeftStatus(String),
     SetStatusMessage(String),
     SetTabBarRule(bool),
-    SetRightStatus(String),
+    SetRightStatus(String, usize),
     GetDimensions(Sender<(Dimensions, WindowState)>),
     GetSelectionForPane {
         pane_id: PaneId,
@@ -433,6 +433,7 @@ pub struct TermWindow {
     tab_bar: TabBarState,
     fancy_tab_bar: Option<box_model::ComputedElement>,
     pub right_status: String,
+    right_status_button_cells: usize,
     pub left_status: String,
     pub status_message: String,
     pub tab_bar_rule: bool,
@@ -443,6 +444,7 @@ pub struct TermWindow {
     is_click_to_focus_window: bool,
     last_mouse_coords: (usize, i64),
     window_drag_position: Option<MouseEvent>,
+    tab_drag: Option<mouseevent::TabDrag>,
     current_mouse_event: Option<MouseEvent>,
     prev_cursor: PrevCursorPos,
     last_scroll_info: RenderableDimensions,
@@ -607,6 +609,7 @@ impl TermWindow {
         self.load_os_parameters();
 
         if self.focused.is_none() {
+            self.tab_drag = None;
             self.last_mouse_click = None;
             self.current_mouse_buttons.clear();
             self.current_mouse_capture = None;
@@ -792,12 +795,14 @@ impl TermWindow {
             tab_bar: TabBarState::default(),
             fancy_tab_bar: None,
             right_status: String::new(),
+            right_status_button_cells: 0,
             left_status: String::new(),
             status_message: String::new(),
             tab_bar_rule: false,
             last_painted_tab_count: 0,
             last_mouse_coords: (0, -1),
             window_drag_position: None,
+            tab_drag: None,
             current_mouse_event: None,
             current_modifier_and_leds: Default::default(),
             prev_cursor: PrevCursorPos::new(),
@@ -1266,7 +1271,11 @@ impl TermWindow {
                     tx.try_send(result).ok();
                 }
             }
-            TermWindowNotif::SetRightStatus(status) => {
+            TermWindowNotif::SetRightStatus(status, buttons) => {
+                if self.right_status_button_cells != buttons {
+                    self.right_status_button_cells = buttons;
+                    self.refresh_right_status_cursor(window);
+                }
                 if status != self.right_status {
                     self.right_status = status;
                     self.update_title_post_status();

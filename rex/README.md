@@ -11,7 +11,7 @@ configuration, and the host helpers.
 | --- | --- |
 | `bin/wezterm-rex` | The launcher. It opens an ordinary shell with the Rex profile. |
 | `bin/tm` | The session chooser and attachment (`tm`, `tm NAME`). `rex-attach` is the same program. |
-| `bin/rex-agent-status`, `bin/rex-agent-shell` | Claude Code and Codex hooks: agent status in the tab bar, agent commands in their own terminals. |
+| `bin/rex-agent-status`, `bin/rex-agent-shell` | Show agent status in tabs and run selected commands in the task panel. |
 | `bin/imgcat`, `bin/wezterm-audio` | Kitty images and OSC 7377 audio. |
 | `config/` | The WezTerm profile (`wezterm-rex.lua`) and the Rex workflow modules. `config/rex/server.lua` is the companion that the Rex server loads. |
 | `scripts/package` | Makes `rexterm-linux-x86_64.tar.gz` from a build. |
@@ -24,19 +24,46 @@ exits in less than 200 ms. Set `config.quick_exit_hold_ms = 0` to disable
 this or choose another threshold in milliseconds. After that interval
 your normal exit policy applies. The Rex server owns remote block lifetimes.
 
-## Switching sessions
+## Tabs and sessions
+
+Hold the left mouse button on a tab and drag it left or right. The tab
+moves as you cross its neighbors, keeping its panes and splits together.
+Rex remembers the order when you detach and reattach. A click without
+dragging still selects the tab.
 
 Press **Ctrl-Space**, **Ctrl-A**, then **t** to open the session chooser.
-After 600 ms without input or visible output, RexTerm starts reading one
-terminal screen at a time. It keeps the chooser list, screens from hidden
+After 600 ms without input or heavy output in the visible panes, RexTerm
+starts reading one hidden screen at a time. Occasional small updates such
+as a clock can continue. Three output updates or more than 1 KiB in 600 ms
+in any visible pane pause new reads. It keeps the chooser list, screens from hidden
 tabs, and up to three other sessions in memory. Recent sessions take priority.
 For unvisited sessions with up to 16 panes, RexTerm loads the active tab's
 screens without claiming the panes or keeping a live output stream open.
+
+While idle, the GUI prepares up to eight rows of a hidden screen per frame
+using the normal glyph atlas and line cache. It skips the live cursor and
+rechecks the row content and layout when you switch. The renderer copies
+changed rows under the terminal lock and releases it before shaping text.
+The session chooser wakes when its local picker exits. Background layout
+requests release the switch lock while waiting for the server.
 
 A switch can display the cached layout before Rex replies. The displayed
 text may briefly be out of date. RexTerm verifies the session, reconciles
 its layout and sends queued input to confirmed panes. A cache miss uses
 the normal attach path. Detaching clears the cache.
+
+## Agent tasks
+
+The Codex status hook updates the tab without rewriting shell commands.
+With the companion dotfiles installed, ask Codex to run
+`$rex-task cargo test --locked` to put that command in the bottom-right
+panel. The tile stays available while a running or retained task exists.
+Other commands keep using the regular Codex shell. Claude Code keeps its
+automatic command wrapper.
+
+The skill invokes `~/dotfiles/bin/rex-agent-shell --codex 'cargo test --locked'`.
+Rex executes the command on the server host outside the Codex tool sandbox.
+Use it only for commands you want to run there.
 
 ## Reading scrollback
 
@@ -50,10 +77,17 @@ In copy mode, bells and agent status notifications leave your selection
 and reading position alone. You can still use **n** and **N** to move
 between search matches.
 
-## Downloads
+## Uploads and downloads
+
+In a Rex pane, paste an image or files with **Ctrl-Shift-V**, or drop
+files onto the window. The bottom-right **↑** bar counts bytes across
+the batch. It stops at 99% until Rex confirms the upload and pastes the
+paths. **↑ Uploaded** stays visible for three seconds, including for
+small images that finish between frames.
 
 Run `rex-download FILE...` in a Rex pane. The right side of the tab bar
-shows progress as each file arrives. Click **Done** within 20 seconds to
+shows progress as each file arrives. The pointer changes to a hand over
+**Done**. Click it within 20 seconds to
 reveal the saved files in COSMIC Files or your desktop file manager.
 If file selection is unavailable, the containing folder opens instead.
 The same button appears after **Ctrl-S** in an image preview.

@@ -261,8 +261,14 @@ function M.apply(config, wezterm, module_dir)
   end
   -- The agent sessions of the window's active tab: the panes whose agent
   -- reports its status (bin/rex-agent-status, OSC 7777).
-  local function tab_agents(window)
-    local found={}
+  local function is_codex(name)
+    return type(name)=='string' and name:lower():match('[^/]+$')=='codex'
+  end
+  local function tab_agents(window,shells)
+    local found,tracked={},{}
+    for _,shell in ipairs(shells) do
+      if is_codex(shell.agent) and shell.parent then tracked[shell.parent]=true end
+    end
     for _,p in ipairs(panes(active_tab(window))) do
       local valid,vars=pcall(function()return p:get_user_vars()end)
       local status,message=agent_status(wezterm,valid and vars or {})
@@ -270,20 +276,23 @@ function M.apply(config, wezterm, module_dir)
         local name=vars.WEZTERM_AGENT_AGENT
         if not name or name=='' then name=(vars.WEZTERM_AGENT_TITLE or ''):match('^(%S+)') or 'agent' end
         local ok,c=pcall(function()return p:rex_context()end)
-        found[#found+1]={name=name,status=status~='' and status or 'idle',title=vars.WEZTERM_AGENT_TITLE or '',
-          detail=(status=='needs_input' and message) or vars.WEZTERM_AGENT_TOOL or '',
-          block_id=ok and c and c.block_id or '',pane_id=p:pane_id(),icon=agent_tile(name)}
+        local block=ok and c and c.block_id or ''
+        if not is_codex(name) or tracked[block] then
+          found[#found+1]={name=name,status=status~='' and status or 'idle',title=vars.WEZTERM_AGENT_TITLE or '',
+            detail=(status=='needs_input' and message) or vars.WEZTERM_AGENT_TOOL or '',
+            block_id=block,pane_id=p:pane_id(),icon=agent_tile(name)}
+        end
       end
     end
     return found
   end
   local function shell_menu(window,pane)
-    local agents=tab_agents(window)
     local target,c=rex_pane(window,pane)
     -- Without Rex there is no agent panel: the button only shows the agents.
     if not target then return end
     local ok,list=pcall(function()return target:rex_call('wezterm.agent_shells_watch')end)
     if not ok or type(list)~='table' then list={} end
+    local agents=tab_agents(window,list)
     local parents={}
     for _,p in ipairs(panes(active_tab(window))) do
       local valid,context=pcall(function()return p:rex_context()end)
@@ -384,13 +393,18 @@ function M.apply(config, wezterm, module_dir)
     -- A list that still has shells can be stale (an agent was killed).
     local store=wezterm.GLOBAL[shells_key] or {}
     local entry=ok and c and store[c.session_id]
-    -- The wrapper tells the GUI through the agent's terminal; a Codex command
-    -- has no terminal. While an agent of this tab works, ask the server.
+    -- Poll for active tasks when their command has no terminal for updates.
+    -- Ordinary Codex commands never create tasks.
     local working=false
     for _,peer in ipairs(panes(active_tab(window))) do
       local valid,peer_vars=pcall(function()return peer:get_user_vars()end)
       local status=valid and agent_status(wezterm,peer_vars)
-      if status=='working' or status=='needs_input' then working=true;break end
+      if status=='working' or status=='needs_input' then
+        if not is_codex(peer_vars.WEZTERM_AGENT_AGENT) or
+            (peer_vars.WEZTERM_AGENT_TOOL or ''):find('rex-agent-shell --codex ',1,true) then
+          working=true;break
+        end
+      end
     end
     local last=(wezterm.GLOBAL.rex_agent_poll or {})[ok and c and c.session_id or '']
     if ok and c and (entry or working) and os.time()-(entry and entry.time or last or 0)>=(entry and 2 or 1) then
@@ -399,9 +413,8 @@ function M.apply(config, wezterm, module_dir)
     end
     local shells=tab_shells(window)
     local items={{Background={Color=background}},{Foreground={Color='#586e75'}},{Text=right~='' and right..' ' or ''}}
-    -- The agent button at the right end: one tile for each agent of this tab
-    -- (Claude, Codex), then the number of running commands. It shows as soon
-    -- as an agent runs in the tab. A click opens the agent panel.
+    -- Codex keeps its tab status. Only a tracked task adds its panel tile.
+    -- Other agents continue to appear as soon as they report status.
     local stack,seen,running={},{},0
     local function add(agent)
       local tile=agent and agent~='' and (agent_tile(agent) or 'shell') or nil
@@ -412,18 +425,16 @@ function M.apply(config, wezterm, module_dir)
       if valid and (agent_status(wezterm,peer_vars)~='' or (peer_vars.WEZTERM_AGENT_AGENT or '')~='') then
         local name=peer_vars.WEZTERM_AGENT_AGENT
         if not name or name=='' then name=(peer_vars.WEZTERM_AGENT_TITLE or ''):match('^(%S+)') or 'agent' end
-        add(name)
+        if not is_codex(name) then add(name) end
       elseif valid and summarize(wezterm,peer_vars).state~='idle' then
-        -- A program that reports its status (Codex: OSC 7501) is an agent
-        -- too: the logo of its app, else of its process (the AI tile when
-        -- it has none).
+        -- Other OSC 7501 programs use their app or process icon.
         local okp,process=pcall(wezterm.json_parse,peer_vars.WEZTERM_REX_PROCESS or 'null')
         local name=summarize(wezterm,peer_vars).app or (okp and type(process)=='table' and (process.name or process.path))
         if not name or name=='' or tostring(name):match('^%d[%d%.]*$') then
           local okf,fg=pcall(function()return peer:get_foreground_process_name()end)
           name=okf and fg or nil
         end
-        add((name and name~='') and name or 'agent')
+        if not is_codex(name) then add((name and name~='') and name or 'agent') end
       end
     end
     for _,shell in ipairs(shells) do
@@ -448,12 +459,24 @@ function M.apply(config, wezterm, module_dir)
     if done and done.expires<=os.time() and not progress then
       downloads[id]=nil;wezterm.GLOBAL.rex_downloads=downloads;done=nil
     end
+    local function transfer_bar(arrow,percent)
+      local filled=percent<0 and 0 or math.floor(percent/10)
+      local bar=('█'):rep(filled)..('░'):rep(10-filled)
+      items[#items+1]={Foreground={Color='#268bd2'}}
+      items[#items+1]={Text=' '..arrow..' '..bar..(percent<0 and '  … ' or string.format(' %2d%% ',percent))}
+    end
+    -- Uploads have no local file to reveal. Keep their non-clickable
+    -- confirmation to the left of the download button and other controls.
+    local upload=window:upload_progress()
+    if upload==100 then
+      items[#items+1]={Foreground={Color='#147d71'}}
+      items[#items+1]={Text=' ↑ Uploaded '}
+    elseif upload then
+      transfer_bar('↑',upload)
+    end
     local label=' ✓ Done '
     if progress then
-      local filled=progress<0 and 0 or math.floor(progress/10)
-      local bar=progress<0 and ('░'):rep(10) or ('█'):rep(filled)..('░'):rep(10-filled)
-      items[#items+1]={Foreground={Color='#268bd2'}}
-      items[#items+1]={Text=' ↓ '..bar..(progress<0 and '  … ' or string.format(' %2d%% ',progress))}
+      transfer_bar('↓',progress)
     elseif done then
       items[#items+1]={Background={Color='#147d71'}}
       items[#items+1]={Foreground={Color='#ffffff'}}
@@ -482,7 +505,9 @@ function M.apply(config, wezterm, module_dir)
     local all_buttons=wezterm.GLOBAL.rex_status_buttons or {}
     all_buttons[tostring(window:window_id())]=next(buttons) and buttons or nil
     wezterm.GLOBAL.rex_status_buttons=all_buttons
-    window:set_right_status((progress or done or right~='' or #stack>0 or tailscale~='') and wezterm.format(items) or '')
+    local outer=buttons.download or buttons.tailscale or buttons.agents
+    local visible=upload or progress or done or right~='' or #stack>0 or tailscale~=''
+    window:set_right_status(visible and wezterm.format(items) or '',outer and outer[2]+1 or 0)
   end)
   -- The name of a process. Claude Code runs a binary named after its
   -- version (~/.local/share/claude/versions/2.1.326): use the program's

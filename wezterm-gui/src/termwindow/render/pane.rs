@@ -34,13 +34,56 @@ impl crate::TermWindow {
         pos: &PositionedPane,
         layers: &mut TripleLayerQuadAllocator,
     ) -> anyhow::Result<()> {
+        self.paint_pane_rows(pos, layers, None)
+    }
+
+    /// Build normal line quads and atlas entries without presenting a hidden
+    /// pane, updating focus, or starting its live stream.
+    pub(super) fn warm_rex_rows(&mut self) {
+        use mux::pane::Pane;
+        if self.config.use_box_model_render || self.focused.is_none() {
+            return;
+        }
+        let Some(active) = self.get_active_pane_no_overlay() else { return };
+        let Some(domain) = mux::Mux::get().get_domain(active.domain_id()) else { return };
+        let Some(rex) = domain.downcast_ref::<mux::rex::RexDomain>() else { return };
+        let Some((pane, rows)) = rex.idle_render_rows(self.mux_window_id) else { return };
+        let dims = pane.get_dimensions();
+        let pos = PositionedPane {
+            index: 0, is_active: true, is_zoomed: false, is_floating: false,
+            left: 0, top: 0, width: dims.cols, height: dims.viewport_rows,
+            pixel_width: dims.cols * self.render_metrics.cell_size.width as usize,
+            pixel_height: dims.viewport_rows * self.render_metrics.cell_size.height as usize,
+            pane,
+        };
+        let animation = self.has_animation.borrow_mut().take();
+        let mut buffer = HeapQuadAllocator::default();
+        let result = self.paint_pane_rows(&pos, &mut TripleLayerQuadAllocator::Heap(&mut buffer), Some(rows.clone()));
+        self.has_animation.replace(animation);
+        match result {
+            Err(err) => log::debug!("Rex idle render skipped: {err:#}"),
+            Ok(()) if rows.end == dims.viewport_rows =>
+                log::debug!("Rex idle render ready pane={}", pos.pane.pane_id()),
+            _ => {}
+        }
+        self.update_next_frame_time(Some(Instant::now() + std::time::Duration::from_millis(16)));
+    }
+
+    fn paint_pane_rows(
+        &mut self,
+        pos: &PositionedPane,
+        layers: &mut TripleLayerQuadAllocator,
+        preview: Option<std::ops::Range<usize>>,
+    ) -> anyhow::Result<()> {
         if self.config.use_box_model_render {
             return self.paint_pane_box_model(pos);
         }
-
+        let visible = preview.is_none();
         let mut dims = pos.pane.get_dimensions();
-        self.recenter_scrollback(&pos.pane, dims);
-        self.check_for_dirty_lines_and_invalidate_selection(&pos.pane);
+        if visible {
+            self.recenter_scrollback(&pos.pane, dims);
+            self.check_for_dirty_lines_and_invalidate_selection(&pos.pane);
+        }
         /*
         let zone = {
             let dims = pos.pane.get_dimensions();
@@ -61,11 +104,11 @@ impl crate::TermWindow {
         let global_cursor_bg = self.palette().cursor_bg;
         let config = self.config.clone();
         let mut palette = pos.pane.palette();
-        if self.pane_state(pos.pane.pane_id()).marked {
+        if visible && self.pane_state(pos.pane.pane_id()).marked {
             let (r,g,b,a)=palette.background.to_tuple_rgba();
             palette.background=(r*0.94,g*0.94,b*0.94,a).into();
         }
-        let style=self.pane_state(pos.pane.pane_id()).selection_style.clone();
+        let style=if visible { self.pane_state(pos.pane.pane_id()).selection_style.clone() } else { None };
         let style=if let Some((until,style))=style {
             if Instant::now()<until {self.update_next_frame_time(Some(until));Some(style)}
             else {self.pane_state(pos.pane.pane_id()).selection_style=None;self.quad_generation+=1;None}
@@ -104,7 +147,7 @@ impl crate::TermWindow {
         let top_pixel_y = top_bar_height + padding_top + border.top.get() as f32;
 
         let cursor = pos.pane.get_cursor_position();
-        if pos.is_active {
+        if visible && pos.is_active {
             self.prev_cursor.update(&cursor);
         }
 
@@ -114,7 +157,7 @@ impl crate::TermWindow {
         // even if a key arrives before that notification is processed.
         let current_viewport = pos.pane.copy_mode_scroll_position()
             .map(|(position, _)| -position)
-            .or_else(|| self.get_viewport(pane_id));
+            .or_else(|| if visible { self.get_viewport(pane_id) } else { None });
         if pos.pane.downcast_ref::<crate::overlay::CopyOverlay>().is_some() {
             log::debug!(target: "copy_scroll", "COPY_PAINTED {} {}", pane_id, current_viewport.unwrap_or(dims.physical_top));
         }
@@ -151,7 +194,7 @@ impl crate::TermWindow {
             top_pixel_y,
         );
 
-        if self.window_background.is_empty() || pos.is_floating {
+        if visible && (self.window_background.is_empty() || pos.is_floating) {
             // Per-pane, palette-specified background
 
             let mut quad = self
@@ -176,7 +219,7 @@ impl crate::TermWindow {
             });
         }
 
-        {
+        if visible {
             // If the bell is ringing, we draw another background layer over the
             // top of this in the configured bell color
             if let Some(intensity) = self.get_intensity_if_bell_target_ringing(
@@ -230,7 +273,7 @@ impl crate::TermWindow {
         // do a per-pane scrollbar.  That will require more extensive
         // changes to ScrollHit, mouse positioning, PositionedPane
         // and tab size calculation.
-        if pos.is_active
+        if visible && pos.is_active
             && self.show_scroll_bar
             && (!self.is_floating_pane_active() || pos.is_floating)
         {
@@ -310,17 +353,17 @@ impl crate::TermWindow {
             .context("filled_rectangle")?;
         }
 
-        let (selrange, rectangular) = {
+        let (selrange, rectangular) = if visible {
             let sel = self.selection(pos.pane.pane_id());
             (sel.range.clone(), sel.rectangular)
-        };
+        } else { (None, false) };
 
         let mut scroll_position = if self.config.copy_mode_smooth_scrolling && pos.pane.copy_mode_scroll_position().is_some() {
             pos.pane.copy_mode_scroll_position()
         } else if self.config.tmux_smooth_scrolling && current_viewport.is_none() {
             pos.pane.tmux_copy_scroll_position()
         } else { None };
-        if scroll_position.is_none() { self.pane_state(pane_id).copy_scroll = None; }
+        if visible && scroll_position.is_none() { self.pane_state(pane_id).copy_scroll = None; }
         let buffered_scroll = scroll_position.is_some();
         let mut scroll_buffer = HeapQuadAllocator::default();
         let mut cursor_buffer = HeapQuadAllocator::default();
@@ -343,6 +386,12 @@ impl crate::TermWindow {
                 None => dims.physical_top..dims.physical_top + dims.viewport_rows as StableRowIndex,
             };
 
+            let offset = preview.as_ref().map_or(0, |rows| rows.start);
+            let stable_range = if let Some(rows) = preview {
+                stable_range.start + rows.start as isize..stable_range.start + rows.end as isize
+            } else {
+                stable_range
+            };
             pos.pane
                 .apply_hyperlinks(stable_range.clone(), &self.config.hyperlink_rules);
 
@@ -542,6 +591,7 @@ impl crate::TermWindow {
                                 * self.term_window.render_metrics.cell_size.height as f32,
                         left_pixel_x: NotNan::new(self.left_pixel_x).unwrap(),
                         phys_line_idx: line_idx,
+                        cols: self.dims.cols,
                         reverse_video: self.dims.reverse_video,
                     };
 
@@ -715,7 +765,25 @@ impl crate::TermWindow {
                 }
             }
 
-            pos.pane.with_lines_mut(stable_range.clone(), &mut render);
+            if let Some(rex) = pos.pane.downcast_ref::<mux::rex::RexPane>() {
+                if visible {
+                    pos.pane.prepare_for_display();
+                }
+                let (first, rows) = rex.snapshot_rows(stable_range, |line| {
+                    render.term_window.cached_line(line, true)
+                });
+                let top = first - offset as isize;
+                for (idx, state) in rows.iter().enumerate() {
+                    let idx = idx + offset;
+                    // The focused cursor, IME and blink state belong to the live frame.
+                    if !visible && top + idx as isize == cursor.y {
+                        continue;
+                    }
+                    render.render_line(top, idx, state.snapshot.as_ref().unwrap(), 0)?;
+                }
+            } else {
+                pos.pane.with_lines_mut(stable_range, &mut render);
+            }
             if buffered_scroll { scroll_position = render.copy_scroll_position; cursor_rect = render.cursor_rect; copy_selection = render.copy_selection.clone(); }
             if let Some(error) = render.error.take() {
                 return Err(error).context("error while calling with_lines_mut");

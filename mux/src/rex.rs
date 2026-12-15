@@ -80,6 +80,7 @@ struct State {
     /// Recent sessions first, followed by idle previews. Data sockets close
     /// on detach. The last layout and terminal screens stay in memory.
     parked: Vec<ParkedSession>,
+    render_queue: std::collections::VecDeque<(std::sync::Weak<RexPane>, usize)>,
     session_list: Option<(std::time::Instant, Vec<Value>)>,
     /// The tab order (server windows) after a tab move that the GUI showed at
     /// once, and when: views from before the move do not undo it meanwhile.
@@ -391,16 +392,34 @@ impl RexDomain {
         self.relayout().await
     }
     async fn refresh(&self) -> Result<()> {
+        self.refresh_view(None).await
+    }
+
+    async fn refresh_view(&self, event_generation: Option<usize>) -> Result<()> {
         let (client, session) = self.connection()?;
-        let reply = client
-            .call("session.view", json!({"session_id":session}))
-            .await?;
-        let revision=reply["revision"].clone();
-        match self.apply_view(reply).await {
-            Ok(())=>Ok(()),
-            Err(error)=>{
-                let latest=client.call("session.view",json!({"session_id":session})).await?;
-                if latest["revision"]!=revision {self.apply_view(latest).await}else{Err(error)}
+        let mut failed = None;
+        loop {
+            // A background RPC can take several frames. Serialize only its
+            // commit with a switch, and reject replies from an old attachment.
+            let reply = client.call("session.view", json!({"session_id":session})).await?;
+            let _switch = if let Some(generation) = event_generation {
+                let guard = self.switching.lock().await;
+                let state = self.state.lock();
+                if state.generation != generation || state.session != session {
+                    return Ok(());
+                }
+                Some(guard)
+            } else {
+                None
+            };
+            let revision = reply["revision"].clone();
+            if let Some((previous, error)) = failed.take() {
+                if previous == revision { return Err(error); }
+                return self.apply_view(reply).await;
+            }
+            match self.apply_view(reply).await {
+                Ok(()) => return Ok(()),
+                Err(error) => failed = Some((revision, error)),
             }
         }
     }
@@ -1481,6 +1500,7 @@ impl Domain for RexDomain {
             s.session = session;
             s.window = Some(window);
             s.generation += 1;
+            s.render_queue.clear();
             s.generation
         };
         self.apply_view(initial_view).await?;
@@ -1540,7 +1560,7 @@ impl Domain for RexDomain {
                     let ours=envelope["payload"]["session_id"].as_str().is_some_and(|id|id==domain.state.lock().session);
                     log::warn!("Rex dropped an event too large to send: {}",envelope["payload"]);
                     if ours {
-                        if let Err(e)=domain.refresh().await{log::error!("Rex refresh after a dropped event: {e:#}")}
+                        if let Err(e)=domain.refresh_view(Some(generation)).await{log::error!("Rex refresh after a dropped event: {e:#}")}
                         let panes=domain.state.lock().panes.values().cloned().collect::<Vec<_>>();
                         for pane in panes {
                             if let Err(e)=pane.refresh_status().await{log::debug!("Rex status after a dropped event: {e:#}")}
@@ -1565,7 +1585,11 @@ impl Domain for RexDomain {
                     let pane=body["block_id"].as_str().and_then(|b|domain.state.lock().panes.get(b).cloned());
                     if let Some(pane)=pane {
                         match body["name"].as_str().unwrap_or("") {
-                            "program_status_changed"|"program_status_removed"=>{if let Err(e)=pane.refresh_status().await{log::error!("Rex status: {e:#}")}},
+                            "program_status_changed"|"program_status_removed"=>{
+                                drop(_switch);
+                                if let Err(e)=pane.refresh_status().await{log::error!("Rex status: {e:#}")}
+                                continue;
+                            },
                             "process_changed"=>{
                                 let foreground=body["payload"]["foreground"].clone();
                                 pane.publish_var("WEZTERM_REX_PROCESS",foreground.to_string());
@@ -1579,7 +1603,10 @@ impl Domain for RexDomain {
                         }
                     }
                 }
-                if p["type"]=="session_view_changed" {if let Err(e)=domain.refresh().await{log::error!("Rex layout: {e:#}")}}
+                if p["type"]=="session_view_changed" {
+                    drop(_switch);
+                    if let Err(e)=domain.refresh_view(Some(generation)).await{log::error!("Rex layout: {e:#}")}
+                }
             }
         }).detach();
         Ok(())
@@ -1603,6 +1630,7 @@ impl Domain for RexDomain {
         let (tabs, panes) = {
             let mut s = self.state.lock();
             s.generation += 1;
+            s.render_queue.clear();
             s.client = None;
             s.revision = None;
             s.parked.clear();
@@ -1718,7 +1746,7 @@ impl Domain for RexDomain {
 }
 
 struct Input {
-    activity: Arc<Mutex<std::time::Instant>>,
+    activity: Arc<Mutex<idle::Activity>>,
     pending: Mutex<Option<Vec<(String,Value)>>>,
     suspended: bool,
     client: Client,
@@ -1736,7 +1764,7 @@ impl Input {
     }
     fn call(&self, method: &str, payload: Value) -> Result<()> {
         if matches!(method, "block.event" | "com.superlogical.terminal.write") {
-            *self.activity.lock() = std::time::Instant::now();
+            self.activity.lock().pause(std::time::Instant::now());
         }
         // Resize/key-release notifications for the old tab can arrive while
         // session.attach has already switched the control stream.
@@ -1835,6 +1863,21 @@ struct ResizeSend {
 }
 const RESIZE_SEND_GAP: std::time::Duration = std::time::Duration::from_millis(60);
 impl RexPane {
+    /// Capture only the rows needed by the renderer. The callback shares
+    /// unchanged rows and copies changed rows before the parser resumes.
+    pub fn snapshot_rows<T>(&self, range: Range<isize>, mut capture: impl FnMut(&Line) -> T) -> (isize, Vec<T>) {
+        let mut term = self.actor.terminal.lock().unwrap();
+        let screen = term.screen_mut();
+        let phys = screen.stable_range(&range);
+        let first = screen.phys_to_stable_row_index(phys.start);
+        let mut rows = Vec::with_capacity(phys.len());
+        screen.with_phys_lines_mut(phys, |lines| {
+            rows.extend(lines.iter().map(|line| capture(line)));
+        });
+        (first, rows)
+    }
+
+
     fn queue_size(&self, size: TerminalSize) -> Result<()> {
         let wait = {
             let mut state = self.resize_send.lock();
@@ -1900,7 +1943,7 @@ impl RexPane {
             "palette":palette.colors.0.iter().enumerate().map(|(i,c)|format!("{i}={}",c.to_rgb_string())).collect::<Vec<_>>()
         }});
         let theme_client=client.clone();
-        let activity = Arc::new(Mutex::new(std::time::Instant::now()));
+        let activity = Arc::new(Mutex::new(idle::Activity::new()));
         let output_activity = activity.clone();
         let actor = Actor::start_with_config_deferred(
             endpoint.clone(),
@@ -1909,8 +1952,10 @@ impl RexPane {
             block.clone(),
             Arc::new(config::TermConfig::new()),
             move |event| {
-                if matches!(&event, Event::Updated) {
-                    *output_activity.lock() = std::time::Instant::now();
+                match &event {
+                    Event::Updated => output_activity.lock().pause(std::time::Instant::now()),
+                    Event::Output(bytes) => output_activity.lock().output(std::time::Instant::now(), *bytes),
+                    _ => {}
                 }
                 if matches!(&event,Event::Activated) {
                     if let Ok(reply)=theme_client.enqueue("com.superlogical.terminal.set_theme",theme.clone()) {
@@ -2234,20 +2279,51 @@ impl RexPane {
                         .context("upload path")
                 })
                 .collect::<Result<Vec<_>>>()?;
-            return smol::unblock(move || -> Result<Value> {
+            anyhow::ensure!(!paths.is_empty(), "No files to upload");
+            let progress = Arc::new(std::sync::atomic::AtomicI32::new(-1));
+            let mux = Mux::get();
+            let window_id = mux.resolve_pane_id(self.id).map(|(_, id, _)| id);
+            if let Some(window) = window_id.and_then(|id| mux.get_window(id)) {
+                window.track_upload(&progress);
+            }
+            smol::unblock(move || -> Result<()> {
                 tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
-                    let batch=wezterm_rex::upload::new_uuid()?;let count=paths.len();let mut transfers=tokio::task::JoinSet::new();
-                    let files=paths.into_iter().map(wezterm_rex::upload::File::path).map(|f|f.size().map(|size|(f,size))).collect::<Result<Vec<_>>>()?;
-                    for (index,(file,size)) in files.into_iter().enumerate() {
-                        let reference=format!("upload:{}",wezterm_rex::upload::new_uuid()?);
-                        let ticket=client.call("com.superlogical.terminal.upload_begin",json!({"session_id":session,"block_id":block,"args":{"ref":reference,"name":file.name,"size":size,"batch":batch,"index":index,"count":count}})).await?;
-                        let ticket=ticket["ticket"].as_str().context("upload ticket")?.to_owned();let endpoint=endpoint.clone();
-                        transfers.spawn(async move {wezterm_rex::upload::send(&endpoint,&ticket,&file,size).await});
+                    use wezterm_rex::upload;
+                    let batch = upload::new_uuid()?;
+                    let count = paths.len();
+                    let mut transfers = tokio::task::JoinSet::new();
+                    let files = paths.into_iter().map(upload::File::path)
+                        .map(|file| file.size().map(|size| (file, size))).collect::<Result<Vec<_>>>()?;
+                    let total = files.iter().map(|(_, size)| *size as u128).sum::<u128>();
+                    let sent = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                    progress.store(0, Ordering::Relaxed);
+                    for (index, (file, size)) in files.into_iter().enumerate() {
+                        let reference = format!("upload:{}", upload::new_uuid()?);
+                        let ticket = client.call("com.superlogical.terminal.upload_begin", json!({
+                            "session_id": session, "block_id": block,
+                            "args": {"ref": reference, "name": file.name, "size": size,
+                                     "batch": batch, "index": index, "count": count}
+                        })).await?;
+                        let ticket = ticket["ticket"].as_str().context("upload ticket")?.to_owned();
+                        let endpoint = endpoint.clone();
+                        let sent = sent.clone();
+                        let progress = progress.clone();
+                        transfers.spawn(async move {
+                            upload::send_with_progress(&endpoint, &ticket, &file, size, |n| {
+                                let bytes = sent.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
+                                let percent = (100 * bytes as u128 / total.max(1)).min(99);
+                                progress.fetch_max(percent as i32, Ordering::Relaxed);
+                            }).await
+                        });
                     }
-                    while let Some(result)=transfers.join_next().await {result??;}
-                    Ok(Value::Null)
+                    while let Some(result) = transfers.join_next().await { result??; }
+                    Ok(())
                 })
-            }).await;
+            }).await?;
+            if let Some(window) = window_id.and_then(|id| mux.get_window(id)) {
+                window.upload_complete();
+            }
+            return Ok(Value::Null);
         }
         if method == "wezterm.switch_session" {
             let domain = Mux::get().get_domain(self.domain).context("Rex domain")?;

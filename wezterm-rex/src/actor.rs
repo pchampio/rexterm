@@ -18,7 +18,14 @@ pub struct Frame {
     pub connected: bool,
     pub error: Option<String>,
 }
-pub enum Event { Activated, Alert(wezterm_term::Alert), Metadata(Value), Updated }
+pub enum Event {
+    Activated,
+    Alert(wezterm_term::Alert),
+    Metadata(Value),
+    Updated,
+    /// A live screen update, with the bytes consumed since the last paint notification.
+    Output(usize),
+}
 struct AlertRelay(Arc<dyn Fn(Event)+Send+Sync>);
 impl wezterm_term::AlertHandler for AlertRelay {
     fn alert(&mut self, alert:wezterm_term::Alert) {(self.0)(Event::Alert(alert));}
@@ -154,6 +161,7 @@ impl Actor {
                     // build: on its own thread, while the output goes on.
                     let mut history=pending.map(|pending|build_history(pending,&term));
                     let mut last_update = std::time::Instant::now();
+                    let mut output_bytes = 0usize;
                     let timing = std::env::var_os("WEZTERM_REX_TIMING").is_some();
                     let mut stats = crate::stream::Stats::default();
                     let mut hold_timer=tokio::time::interval(Duration::from_millis(50));
@@ -183,6 +191,7 @@ impl Actor {
                                     let start = timing.then(std::time::Instant::now);
                                     feed_batch(&term, &mut parser, batch.slices(), &*notify, Some(&resize_target))?;
                                     offset += batch.len as u64;
+                                    output_bytes += batch.len;
                                     let queued = reader.buffered();
                                     if let Some(start) = start {
                                         stats.record(&block, start, batch.len, queued);
@@ -191,7 +200,7 @@ impl Actor {
                                     // parser need not wake the window once per network read.
                                     if !queued || last_update.elapsed() >= Duration::from_millis(4) {
                                         publish(&term, &shared);
-                                        notify(Event::Updated);
+                                        notify(Event::Output(std::mem::take(&mut output_bytes)));
                                         last_update = std::time::Instant::now();
                                     }
                                 },

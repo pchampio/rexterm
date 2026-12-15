@@ -52,7 +52,8 @@ async fn main() -> anyhow::Result<()> {
     let updates = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
     let seen = updates.clone();
     let actor = wezterm_rex::actor::Actor::start(endpoint, client, session, block, move |event| {
-        if let wezterm_rex::actor::Event::Updated = event {
+        use wezterm_rex::actor::Event;
+        if matches!(event, Event::Updated | Event::Output(_)) {
             seen.lock().unwrap().push(start.elapsed());
         }
     })

@@ -15,9 +15,46 @@ pub struct Window {
     workspace: String,
     title: String,
     initial_position: Option<GuiPosition>,
-    // Each download task owns its counter. Dropping it also clears the
-    // indicator on failure, cancellation, or a switch away from its pane.
-    downloads: Mutex<Vec<Weak<AtomicI32>>>,
+    downloads: Mutex<Transfers>,
+    uploads: Mutex<Transfers>,
+}
+
+/// Each transfer owns its counter, so cancellations and errors disappear
+/// automatically. Keep a short confirmation for even a one-frame upload.
+#[derive(Default)]
+struct Transfers {
+    active: Vec<Weak<AtomicI32>>,
+    completed: Option<std::time::Instant>,
+}
+
+impl Transfers {
+    fn track(&mut self, progress: &Arc<AtomicI32>) {
+        self.completed = None;
+        self.active.push(Arc::downgrade(progress));
+    }
+
+    /// Mean of live batches. -1 indicates unknown size, 100 confirmed success.
+    fn progress(&mut self) -> Option<i32> {
+        let mut total = 0;
+        let mut unknown = false;
+        self.active.retain(|entry| {
+            if let Some(counter) = entry.upgrade() {
+                let value = counter.load(Ordering::Relaxed);
+                unknown |= value < 0;
+                total += value;
+                true
+            } else {
+                false
+            }
+        });
+        if self.active.is_empty() {
+            self.completed.filter(|at| at.elapsed().as_secs() < 3).map(|_| 100)
+        } else if unknown {
+            Some(-1)
+        } else {
+            Some(total / self.active.len() as i32)
+        }
+    }
 }
 
 impl Window {
@@ -32,35 +69,28 @@ impl Window {
             workspace: workspace.unwrap_or_else(|| Mux::get().active_workspace()),
             initial_position,
             downloads: Mutex::default(),
+            uploads: Mutex::default(),
         }
     }
 
     pub fn track_download(&self, progress: &Arc<AtomicI32>) {
-        self.downloads.lock().push(Arc::downgrade(progress));
+        self.downloads.lock().track(progress);
     }
 
-    /// The mean percentage of live batches, or -1 while the size is unknown.
     pub fn download_progress(&self) -> Option<i32> {
-        let mut downloads = self.downloads.lock();
-        let mut total = 0;
-        let mut unknown = false;
-        downloads.retain(|entry| {
-            if let Some(counter) = entry.upgrade() {
-                let value = counter.load(Ordering::Relaxed);
-                unknown |= value < 0;
-                total += value;
-                true
-            } else {
-                false
-            }
-        });
-        if downloads.is_empty() {
-            None
-        } else if unknown {
-            Some(-1)
-        } else {
-            Some(total / downloads.len() as i32)
-        }
+        self.downloads.lock().progress()
+    }
+
+    pub fn track_upload(&self, progress: &Arc<AtomicI32>) {
+        self.uploads.lock().track(progress);
+    }
+
+    pub fn upload_complete(&self) {
+        self.uploads.lock().completed = Some(std::time::Instant::now());
+    }
+
+    pub fn upload_progress(&self) -> Option<i32> {
+        self.uploads.lock().progress()
     }
 
     /// Return initial position of the window.
@@ -324,5 +354,46 @@ impl Window {
         if invalidated {
             self.invalidate();
         }
+    }
+}
+
+#[cfg(test)]
+mod transfer_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn upload_and_download_counters_are_independent() {
+        let window = Window::new(Some("test".into()), None);
+        let upload = Arc::new(AtomicI32::new(-1));
+        let download = Arc::new(AtomicI32::new(70));
+        window.track_upload(&upload);
+        window.track_download(&download);
+        assert_eq!(window.upload_progress(), Some(-1));
+        upload.store(99, Ordering::Relaxed);
+        assert_eq!(window.upload_progress(), Some(99));
+        drop(upload);
+        window.upload_complete();
+        assert_eq!(window.upload_progress(), Some(100));
+        assert_eq!(window.download_progress(), Some(70));
+        window.uploads.lock().completed = Some(Instant::now() - Duration::from_secs(4));
+        assert_eq!(window.upload_progress(), None);
+        drop(download);
+        assert_eq!(window.download_progress(), None);
+    }
+
+    #[test]
+    fn cancelled_batches_leave_no_confirmation() {
+        let window = Window::new(Some("test".into()), None);
+        window.upload_complete();
+        let first = Arc::new(AtomicI32::new(25));
+        let second = Arc::new(AtomicI32::new(75));
+        window.track_upload(&first);
+        window.track_upload(&second);
+        assert_eq!(window.upload_progress(), Some(50));
+        drop(second);
+        assert_eq!(window.upload_progress(), Some(25));
+        drop(first);
+        assert_eq!(window.upload_progress(), None);
     }
 }

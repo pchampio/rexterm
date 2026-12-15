@@ -24,7 +24,9 @@ function M.open(wezterm,w,p,opts,done)
   end
   local popup=p:spawn_popup{domain={DomainName='local'},args={'sh','-c',command,'rex-fzf',file,output,finished},width=opts.width or .65,height=opts.height or .65,cwd=wezterm.home_dir}
   local function clean()for _,path in ipairs{file,output,finished}do os.remove(path)end end
-  local function poll()
+  wezterm.time.call_after(0,function()
+    -- Close even a quick-exit popup before sending input to its origin.
+    popup:wait_for_exit(true)
     local f=io.open(finished,'r')
     if f then
       f:close();local result=io.open(output,'r');local text=result and result:read('*a') or '';if result then result:close()end
@@ -33,19 +35,13 @@ function M.open(wezterm,w,p,opts,done)
       local query=opts.query and table.remove(lines,1) or nil
       local key=table.remove(lines,1)
       if key and key~='esc' and key~='ctrl-c' then
-        -- The PTY may still exist for one frame. Hide it before invoking the
-        -- continuation, so password/command input always targets its origin.
-        pcall(function()popup:set_popup_visible(false)end)
         if opts.capture then done(table.concat(lines,' '),key)
         elseif opts.menu and key~='' then done(key,key)
         else local index=tonumber((lines[1] or ''):match('^(%d+)\t'));done(index and opts.choices[index].id or query,key) end
       end
       return
     end
-    local ok,live=pcall(wezterm.mux.get_pane,popup:pane_id())
-    if not ok or not live then clean();return end
-    wezterm.time.call_after(.025,poll)
-  end
-  wezterm.time.call_after(.025,poll)
+    clean()
+  end)
 end
 return M

@@ -122,6 +122,7 @@ pub enum LocalPaneConnectionState {
 }
 
 pub struct LocalPane {
+    exit_notice: Receiver<()>,
     pane_id: PaneId,
     terminal: Mutex<Terminal>,
     tmux_status: Mutex<Option<Terminal>>,
@@ -1096,6 +1097,7 @@ impl AlertHandler for LocalPaneNotifHandler {
 /// Without this, typing `exit` in `cmd.exe` would keep the pane around
 /// until something else triggered the mux to prune dead processes.
 fn split_child(
+    notify_exit: smol::channel::Sender<()>,
     mut process: Box<dyn Child>,
 ) -> (
     Receiver<(IoResult<ExitStatus>, Duration)>,
@@ -1111,6 +1113,7 @@ fn split_child(
     std::thread::spawn(move || {
         let status = process.wait();
         tx.try_send((status, started.elapsed())).ok();
+        drop(notify_exit);
         promise::spawn::spawn_into_main_thread(async move {
             let mux = Mux::get();
             mux.prune_dead_windows();
@@ -1122,6 +1125,11 @@ fn split_child(
 }
 
 impl LocalPane {
+    /// Closing the channel wakes all observers without consuming the exit status.
+    pub fn exit_notice(&self) -> Receiver<()> {
+        self.exit_notice.clone()
+    }
+
     pub(crate) fn set_tmux_prompt_cursor(&self, cursor: Option<usize>) {
         *self.tmux_prompt_cursor.lock() = cursor;
     }
@@ -1319,7 +1327,8 @@ impl LocalPane {
         domain_id: DomainId,
         command_description: String,
     ) -> Self {
-        let (process, signaller, pid) = split_child(process);
+        let (notify_exit, exit_notice) = bounded(1);
+        let (process, signaller, pid) = split_child(notify_exit, process);
 
         terminal.set_device_control_handler(Box::new(LocalPaneDCSHandler {
             pane_id,
@@ -1329,6 +1338,7 @@ impl LocalPane {
 
         Self {
             pane_id,
+            exit_notice,
             terminal: Mutex::new(terminal),
             tmux_status: Mutex::new(None),
             tmux_status_snapshot: Mutex::new(Vec::new()),

@@ -112,6 +112,26 @@ impl UserData for MuxPane {
                 .map_err(mlua::Error::external)?;
             Ok(MuxPane(pane.pane_id()))
         });
+        methods.add_async_method("wait_for_exit", |_, this, close: Option<bool>| async move {
+            let Some(pane) = get_mux()?.get_pane(this.0) else {
+                return Ok(());
+            };
+            let exit = pane.downcast_ref::<mux::localpane::LocalPane>()
+                .ok_or_else(|| mlua::Error::external("wait_for_exit requires a local pane"))?
+                .exit_notice();
+            drop(pane);
+            let _ = exit.recv().await;
+            if close.unwrap_or(false) {
+                let mux = get_mux()?;
+                if let Some(pane) = mux.get_pane(this.0) {
+                    // Consume the exit status first. A quick exit can leave a
+                    // held picker behind even after its process has finished.
+                    let _ = pane.is_dead();
+                    mux.remove_pane(this.0);
+                }
+            }
+            Ok(())
+        });
         methods.add_method("set_popup_visible", |_, this, visible: bool| {
             let mux = get_mux()?;
             let (_, _, tab_id) = mux.resolve_pane_id(this.0).ok_or_else(|| mlua::Error::external("popup pane disappeared"))?;

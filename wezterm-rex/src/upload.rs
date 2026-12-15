@@ -86,12 +86,25 @@ pub fn new_uuid() -> Result<String> {
 /// ends the upload. Rex closes with 1000 once the batch's paths are typed; any other close
 /// means nothing was typed and nothing is left on the server.
 pub async fn send(endpoint: &str, ticket: &str, file: &File, size: u64) -> Result<()> {
+    send_with_progress(endpoint, ticket, file, size, |_| {}).await
+}
+
+/// Report each chunk only after it has been sent. A successful return also
+/// requires the server to confirm the batch and paste the resulting paths.
+pub async fn send_with_progress(
+    endpoint: &str,
+    ticket: &str,
+    file: &File,
+    size: u64,
+    mut sent_chunk: impl FnMut(usize),
+) -> Result<()> {
     let mut socket = transport::socket(endpoint, "/api/data", PROTOCOL).await?;
     wire::handshake(&mut socket, ticket).await?;
     match &file.source {
         Source::Bytes(bytes) => {
             for chunk in bytes.chunks(CHUNK) {
                 socket.send(Message::Binary(chunk.to_vec().into())).await?;
+                sent_chunk(chunk.len());
             }
         }
         Source::Path(path) => {
@@ -110,6 +123,7 @@ pub async fn send(endpoint: &str, ticket: &str, file: &File, size: u64) -> Resul
                 socket
                     .send(Message::Binary(buffer[..n].to_vec().into()))
                     .await?;
+                sent_chunk(n);
             }
             ensure!(sent == size, "{} changed while it was uploading", file.name);
         }

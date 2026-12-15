@@ -109,8 +109,8 @@ impl UserData for GuiWin {
         methods.add_method("get_appearance", |_, _, _: ()| {
             Ok(Connection::get().unwrap().get_appearance().to_string())
         });
-        methods.add_method("set_right_status", |_, this, status: String| {
-            this.window.notify(TermWindowNotif::SetRightStatus(status));
+        methods.add_method("set_right_status", |_, this, (status, buttons): (String, Option<usize>)| {
+            this.window.notify(TermWindowNotif::SetRightStatus(status, buttons.unwrap_or(0)));
             Ok(())
         });
         methods.add_method("set_status_message", |_, this, status: String| {
@@ -125,6 +125,9 @@ impl UserData for GuiWin {
         });
         methods.add_method("download_progress", |_, this, _: ()| {
             Ok(Mux::get().get_window(this.mux_window_id).and_then(|w| w.download_progress()))
+        });
+        methods.add_method("upload_progress", |_, this, _: ()| {
+            Ok(Mux::get().get_window(this.mux_window_id).and_then(|w| w.upload_progress()))
         });
         methods.add_method("show_in_folder", |_, _, paths: Vec<String>| {
             std::thread::spawn(move || show_in_folder(&paths));

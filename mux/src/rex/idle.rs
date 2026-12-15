@@ -7,6 +7,47 @@ const QUIET: Duration = Duration::from_millis(600);
 const REFRESH: Duration = Duration::from_secs(5);
 const MAX_PREVIEW_PANES: usize = 16;
 
+/// A clock or an occasional progress line should not starve hidden tabs.
+/// Track only the last three updates, even when output is continuous.
+pub(super) struct Activity {
+    paused_at: Instant,
+    recent: std::collections::VecDeque<(Instant, usize)>,
+}
+
+impl Activity {
+    pub(super) fn new() -> Self {
+        Self {
+            paused_at: Instant::now(),
+            recent: Default::default(),
+        }
+    }
+
+    pub(super) fn pause(&mut self, now: Instant) {
+        self.paused_at = now;
+    }
+
+    pub(super) fn output(&mut self, now: Instant, bytes: usize) {
+        while self
+            .recent
+            .front()
+            .is_some_and(|(at, _)| now.duration_since(*at) >= QUIET)
+        {
+            self.recent.pop_front();
+        }
+        if self.recent.len() == 3 {
+            self.recent.pop_front();
+        }
+        self.recent.push_back((now, bytes));
+        if self.recent.len() == 3 || self.recent.iter().map(|(_, n)| n).sum::<usize>() > 1024 {
+            self.pause(now);
+        }
+    }
+
+    fn quiet(&self, now: Instant) -> bool {
+        now.duration_since(self.paused_at) >= QUIET
+    }
+}
+
 impl RexDomain {
     pub(super) fn cache_sessions(&self, generation: usize, list: Vec<Value>) {
         let mut state = self.state.lock();
@@ -33,7 +74,7 @@ impl RexDomain {
             && state.panes.values().all(|pane| {
                 let visible = Some(pane.id) == state.focused_pane
                     || state.active_tab_window.as_ref() == Some(&*pane.window.lock());
-                !visible || pane.input.lock().activity.lock().elapsed() >= QUIET
+                !visible || pane.input.lock().activity.lock().quiet(Instant::now())
             })
     }
 
@@ -224,7 +265,7 @@ impl RexDomain {
         Ok(true)
     }
 
-    async fn read_screen(&self, client: &Client, session: &str, pane: &RexPane) -> Result<()> {
+    async fn read_screen(&self, client: &Client, session: &str, pane: &Arc<RexPane>) -> Result<()> {
         let endpoint = self.config.endpoint.clone();
         let (client, session, block, actor) = (
             client.clone(),
@@ -244,6 +285,89 @@ impl RexDomain {
                     .await?
                 })
         })
-        .await
+        .await?;
+        // Never keep a discarded preview alive for the sake of rendering.
+        let window = {
+            let mut state = self.state.lock();
+            if state.render_queue.len() >= MAX_PREVIEW_PANES {
+                state.render_queue.pop_front();
+            }
+            state.render_queue.push_back((Arc::downgrade(pane), 0));
+            state.window
+        };
+        if let Some(window) = window {
+            Mux::get().notify(MuxNotification::WindowInvalidated(window));
+        }
+        Ok(())
+    }
+
+    /// Take one small slice of a hidden viewport during an idle GUI frame.
+    pub fn idle_render_rows(&self, window: WindowId) -> Option<(Arc<RexPane>, Range<usize>)> {
+        let (generation, session) = {
+            let state = self.state.lock();
+            if state.window != Some(window) || state.render_queue.is_empty() {
+                return None;
+            }
+            (state.generation, state.session.clone())
+        };
+        if !self.quiet(generation, &session) {
+            return None;
+        }
+        let mut state = self.state.lock();
+        while let Some((weak, start)) = state.render_queue.pop_front() {
+            let Some(pane) = weak.upgrade() else { continue };
+            if Some(pane.id) == state.focused_pane ||
+                (state.panes.contains_key(&pane.block) &&
+                 state.active_tab_window.as_ref() == Some(&*pane.window.lock())) {
+                continue;
+            }
+            let height = pane.get_dimensions().viewport_rows;
+            if start >= height { continue; }
+            let end = (start + 8).min(height);
+            if end < height {
+                state.render_queue.push_front((weak, end));
+            }
+            return Some((pane, start..end));
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_periodic_updates_do_not_starve_previews() {
+        let mut activity = Activity::new();
+        let start = activity.paused_at;
+        for i in 1..=12 {
+            let at = start + Duration::from_millis(i * 400);
+            activity.output(at, 64);
+            assert_eq!(activity.quiet(at), i >= 2);
+        }
+    }
+
+    #[test]
+    fn input_large_or_frequent_updates_pause_previews() {
+        let mut activity = Activity::new();
+        let mut now = activity.paused_at + QUIET;
+        activity.pause(now);
+        assert!(!activity.quiet(now));
+        now += QUIET;
+        assert!(activity.quiet(now));
+        activity.output(now, 1025);
+        assert!(!activity.quiet(now));
+        now += QUIET;
+        activity.output(now, 600);
+        activity.output(now, 600);
+        assert!(!activity.quiet(now));
+        now += QUIET;
+        for _ in 0..10 {
+            activity.output(now, 1);
+            now += Duration::from_millis(100);
+        }
+        assert!(!activity.quiet(now));
+        assert!(activity.quiet(now + QUIET));
     }
 }

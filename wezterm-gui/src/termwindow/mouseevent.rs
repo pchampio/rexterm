@@ -23,7 +23,107 @@ use wezterm_dynamic::ToDynamic;
 use wezterm_term::input::{MouseButton, MouseEventKind as TMEK};
 use wezterm_term::{ClickPosition, LastMouseClick, StableRowIndex};
 
+/// Keep the hit boxes from the press. Switching tabs can resize their
+/// titles, and moving a short tab past a long one must not move it back.
+pub(super) struct TabDrag {
+    tab: mux::tab::TabId,
+    start_x: isize,
+    slots: Vec<(usize, usize, usize)>,
+    moving: bool,
+}
+
+impl TabDrag {
+    fn target(&mut self, x: isize, current: usize) -> Option<usize> {
+        if !self.moving && self.start_x.abs_diff(x) < 5 {
+            return None;
+        }
+        self.moving = true;
+        let x = x.max(0) as usize;
+        // A little hysteresis at each edge prevents jitter. Past either
+        // end of the strip, stop at the outermost visible tab.
+        let mut target = current;
+        for &(idx, left, width) in &self.slots {
+            let inset = (width / 4).min(5);
+            if idx > current && x >= left + inset {
+                target = target.max(idx);
+            } else if idx < current && x <= left + width - inset {
+                target = target.min(idx);
+            }
+        }
+        (target != current).then_some(target)
+    }
+}
+
 impl super::TermWindow {
+    fn start_tab_drag(&mut self, idx: usize, x: isize) {
+        let mux = Mux::get();
+        let Some(window) = mux.get_window(self.mux_window_id) else {
+            return;
+        };
+        let Some(tab) = window.get_tab_at_idx(idx) else {
+            return;
+        };
+        let slots: Vec<_> = self
+            .ui_items
+            .iter()
+            .filter_map(|item| match item.item_type {
+                UIItemType::TabBar(TabBarItem::Tab { tab_idx, .. }) if item.width > 0 => {
+                    Some((tab_idx, item.x, item.width))
+                }
+                _ => None,
+            })
+            .collect();
+        if slots.len() > 1 {
+            self.tab_drag = Some(TabDrag {
+                tab: tab.tab_id(),
+                start_x: x,
+                slots,
+                moving: false,
+            });
+        }
+    }
+
+    fn tab_drag_mouse_event(&mut self, event: &MouseEvent, context: &dyn WindowOps) -> bool {
+        let Some(mut drag) = self.tab_drag.take() else {
+            return false;
+        };
+        let released = matches!(event.kind, WMEK::Release(MousePress::Left));
+        if !released && !matches!(event.kind, WMEK::Move) {
+            return false;
+        }
+        // Capture the release even over the terminal or a status button.
+        // Some window systems coalesce every motion up to the release.
+        // X11 motion events omit button state. The press established UI
+        // capture and focus loss clears it, just as for divider drags.
+        if released {
+            self.current_mouse_capture = None;
+            self.current_mouse_buttons
+                .retain(|p| *p != MousePress::Left);
+        }
+        let active = Mux::get().get_window(self.mux_window_id).and_then(|win| {
+            let tab = win.get_active_tab()?;
+            (tab.tab_id() == drag.tab).then_some(win.get_active_tab_idx())
+        });
+        if let Some(idx) = active {
+            if let Some(target) = drag.target(event.coords.x, idx) {
+                if let Err(err) = self.move_tab(target) {
+                    log::debug!("Tab drag cancelled: {err:#}");
+                    return true;
+                }
+                context.invalidate();
+            }
+            if !released {
+                if drag.moving {
+                    context.set_cursor(Some(CursorIcon::Grabbing));
+                }
+                self.tab_drag = Some(drag);
+                return true;
+            }
+        }
+        context.set_cursor(Some(CursorIcon::Default));
+        true
+    }
+
     fn clear_terminal_hover(&mut self, context: &dyn WindowOps) {
         if self.current_highlight.take().is_some() {
             context.invalidate();
@@ -226,6 +326,9 @@ impl super::TermWindow {
         let mouse_capture = self.current_mouse_capture.clone();
         self.current_mouse_event.replace(event.clone());
 
+        if self.tab_drag_mouse_event(&event, context) {
+            return;
+        }
         if self.window_overview_mouse(&event, context) {
             return;
         }
@@ -639,6 +742,29 @@ impl super::TermWindow {
         }
     }
 
+    // Use the same cell for hover and click, including when the status
+    // has been clipped on the left by a long row of tabs.
+    fn right_status_cell(&self, item: &UIItem, x: isize) -> usize {
+        let cell = self.render_metrics.cell_size.width.max(1) as isize;
+        (((item.x + item.width) as isize - 1 - x).max(0) / cell) as usize
+    }
+
+    /// Done may appear or expire under a stationary mouse.
+    pub(super) fn refresh_right_status_cursor(&self, context: &dyn WindowOps) {
+        let Some(event) = &self.current_mouse_event else { return };
+        let Some(item) = &self.last_ui_item else { return };
+        if matches!(item.item_type, UIItemType::TabBar(TabBarItem::RightStatus))
+            && item.hit_test(event.coords.x, event.coords.y)
+        {
+            let cell = self.right_status_cell(item, event.coords.x);
+            context.set_cursor(Some(if cell < self.right_status_button_cells {
+                CursorIcon::Pointer
+            } else {
+                CursorIcon::Default
+            }));
+        }
+    }
+
     fn mouse_event_ui_item(
         &mut self,
         item: UIItem,
@@ -648,15 +774,17 @@ impl super::TermWindow {
         context: &dyn WindowOps,
     ) {
         self.last_ui_item.replace(item.clone());
-        if let (UIItemType::TabBar(TabBarItem::RightStatus), WMEK::Press(MousePress::Left)) = (&item.item_type, &event.kind) {
-            // The status text ends at the item's right end.
-            let cell = self.render_metrics.cell_size.width.max(1) as isize;
-            let from_right = ((item.x + item.width) as isize - 1 - event.coords.x as isize).max(0) / cell;
-            crate::scripting::guiwin::set_right_status_click(self.mux_window_id, from_right as usize);
+        let mut button = false;
+        if matches!(item.item_type, UIItemType::TabBar(TabBarItem::RightStatus)) {
+            let cell = self.right_status_cell(&item, event.coords.x);
+            button = cell < self.right_status_button_cells;
+            if matches!(event.kind, WMEK::Press(MousePress::Left)) {
+                crate::scripting::guiwin::set_right_status_click(self.mux_window_id, cell);
+            }
         }
         match item.item_type {
             UIItemType::TabBar(item) => {
-                self.mouse_event_tab_bar(item, event, context);
+                self.mouse_event_tab_bar(item, event, context, button);
             }
             UIItemType::AboveScrollThumb => {
                 self.mouse_event_above_scroll_thumb(item, pane, event, context);
@@ -749,10 +877,12 @@ impl super::TermWindow {
         item: TabBarItem,
         event: MouseEvent,
         context: &dyn WindowOps,
+        button: bool,
     ) {
         match event.kind {
             WMEK::Press(MousePress::Left) => match item {
                 TabBarItem::Tab { tab_idx, .. } => {
+                    self.start_tab_drag(tab_idx, event.coords.x);
                     self.activate_tab(tab_idx as isize).ok();
                 }
                 TabBarItem::NewTabButton { .. } => {
@@ -869,7 +999,7 @@ impl super::TermWindow {
             }
             _ => {}
         }
-        context.set_cursor(Some(CursorIcon::Default));
+        context.set_cursor(Some(if button { CursorIcon::Pointer } else { CursorIcon::Default }));
     }
 
     pub fn mouse_event_above_scroll_thumb(
@@ -1532,5 +1662,26 @@ mod floating_mouse_tests {
         assert!(!pointer_in_pane((9.9, 10.5), 10.0, 5.0, 20.0, 10.0));
         assert!(!pointer_in_pane((10.0, 15.0), 10.0, 5.0, 20.0, 10.0));
         assert!(!pointer_in_pane((-0.1, 0.0), 0.0, 0.0, 20.0, 10.0));
+    }
+}
+
+#[cfg(test)]
+mod tab_drag_tests {
+    use super::TabDrag;
+
+    #[test]
+    fn crosses_unequal_tabs_and_reverses_without_chattering() {
+        let mut drag = TabDrag {
+            tab: 1,
+            start_x: 49,
+            slots: vec![(0, 10, 40), (1, 50, 140), (2, 190, 30)],
+            moving: false,
+        };
+        assert_eq!(drag.target(53, 0), None);
+        assert_eq!(drag.target(56, 0), Some(1));
+        assert_eq!(drag.target(49, 1), None);
+        assert_eq!(drag.target(42, 1), Some(0));
+        assert_eq!(drag.target(900, 0), Some(2));
+        assert_eq!(drag.target(-20, 2), Some(0));
     }
 }

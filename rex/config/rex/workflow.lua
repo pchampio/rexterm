@@ -699,8 +699,15 @@ function M.apply(config, wezterm, module_dir)
       -- WEZTERM_PICKER: an fzf that a zsh key binding started (Ctrl-R), see
       -- the fzf function of the zsh configuration.
       local vars=p:get_user_vars()
-      if picker or (vars.WEZTERM_PICKER or '')~='' or running_picker(vars) or (vars.NVIM_MODE or '')~='' or (name~='' and applications[name]) then perform(w,p,act.SendKey{key=key,mods='CTRL'})
-      else perform(w,p,act.ActivatePaneDirection(direction)) end
+      -- An editor that exited abruptly can leave NVIM_MODE set. The shell
+      -- prompt takes precedence, except for a picker started by a binding.
+      local prompt=vars.WEZTERM_AT_PROMPT=='1' and shells[name]
+      local editor=not prompt and (vars.NVIM_MODE or '')~=''
+      if picker or (vars.WEZTERM_PICKER or '')~='' or running_picker(vars) or editor or applications[name] then
+        perform(w,p,act.SendKey{key=key,mods='CTRL'})
+      else
+        perform(w,p,act.ActivatePaneDirection(direction))
+      end
     end))
   end
   for key,delta in pairs{h=-1,l=1,H=-1,L=1} do bind(key,'ALT',act.ActivateTabRelative(delta)) end
