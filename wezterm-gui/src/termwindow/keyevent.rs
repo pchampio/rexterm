@@ -477,7 +477,7 @@ impl super::TermWindow {
     pub fn raw_key_event_impl(&mut self, key: RawKeyEvent, context: &dyn WindowOps) {
         // Modal UIs need the cooked key first. A raw global binding must not
         // consume Ctrl-j/k before the menu/palette can navigate its choices.
-        if self.window_overview.is_some() || self.get_modal().is_some() {
+        if self.image_viewer.is_some() || self.window_overview.is_some() || self.get_modal().is_some() {
             return;
         }
         // The leader key is a kind of modal modifier key.
@@ -652,6 +652,13 @@ impl super::TermWindow {
     }
 
     pub fn key_event_impl(&mut self, window_key: KeyEvent, context: &dyn WindowOps) {
+        // The image viewer covers the window and takes every key.
+        if self.image_viewer.is_some() {
+            if window_key.key_is_down {
+                self.image_viewer_key(&window_key.key, window_key.modifiers);
+            }
+            return;
+        }
         // The agent panel takes its keys (j/k/l/h/x/H/L, Escape); other
         // keys go on to the pane.
         if self.agent_panel.is_some() && window_key.key_is_down

@@ -326,6 +326,9 @@ impl super::TermWindow {
         let mouse_capture = self.current_mouse_capture.clone();
         self.current_mouse_event.replace(event.clone());
 
+        if self.image_viewer_mouse(&event, context) {
+            return;
+        }
         if self.tab_drag_mouse_event(&event, context) {
             return;
         }

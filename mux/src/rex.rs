@@ -2879,3 +2879,27 @@ impl Pane for RexPane {
         );
     }
 }
+
+/// The bytes of an image preview ticket (the server's
+/// `wezterm.image_preview` answer, as JSON), at most `max` bytes: blocks.
+pub fn receive_image_preview(ticket: &str, max: usize) -> anyhow::Result<(String, Vec<u8>)> {
+    let stream: wezterm_rex::upload::Download = serde_json::from_str(ticket).context("image preview ticket")?;
+    let mut data = Vec::new();
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(stream.receive(&mut data, max, |_, _| {}))?;
+    Ok((stream.name.clone(), data))
+}
+
+/// Write bytes as a new file of the download folder (/tmp, rex-download
+/// numbering: an existing file is never replaced).
+pub fn save_download(name: &str, bytes: &[u8]) -> anyhow::Result<std::path::PathBuf> {
+    use std::io::Write;
+    let (path, mut file) = wezterm_rex::upload::create_download(std::path::Path::new(wezterm_rex::upload::DOWNLOAD_DIR), name)?;
+    if let Err(e) = file.write_all(bytes) {
+        let _ = std::fs::remove_file(&path);
+        return Err(e.into());
+    }
+    Ok(path)
+}

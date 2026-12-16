@@ -139,6 +139,32 @@ impl UserData for GuiWin {
             Ok(RIGHT_STATUS_CLICK.lock().unwrap().iter()
                 .find(|(w, _)| *w == this.mux_window_id).map(|(_, c)| *c))
         });
+        // The image viewer over the whole window: {path=PATH} (a file of
+        // this machine) or {ticket=JSON} (Rex server wezterm.image_preview).
+        methods.add_method("preview_image", |_, this, args: mlua::Table| {
+            let source = match (args.get::<_, Option<String>>("path")?, args.get::<_, Option<String>>("ticket")?) {
+                (_, Some(ticket)) => crate::termwindow::image_viewer::Source::Ticket(ticket),
+                (Some(path), None) => crate::termwindow::image_viewer::Source::File(path.into()),
+                (None, None) => return Err(mlua::Error::external("preview_image: expected path or ticket")),
+            };
+            this.window.notify(TermWindowNotif::Apply(Box::new(move |window| {
+                window.open_image_viewer(source);
+            })));
+            Ok(())
+        });
+        // The file that the image viewer saved last (event image-preview-saved).
+        methods.add_method("image_preview_saved", |_, this, _: ()| {
+            Ok(crate::termwindow::image_viewer::SAVED.lock().unwrap().iter()
+                .find(|(w, _)| *w == this.mux_window_id).map(|(_, p)| p.clone()))
+        });
+        // The image viewer's state as JSON (tests), or nil when it is closed.
+        methods.add_async_method("image_viewer_state", |_, this, _: ()| async move {
+            let (tx, rx) = smol::channel::bounded(1);
+            this.window.notify(TermWindowNotif::Apply(Box::new(move |term_window| {
+                tx.try_send(term_window.image_viewer_state().map(|v| v.to_string())).ok();
+            })));
+            rx.recv().await.map_err(|e| anyhow::anyhow!("{:#}", e)).map_err(luaerr)
+        });
         methods.add_method("set_tab_bar_rule", |_, this, enabled: bool| {
             this.window.notify(TermWindowNotif::SetTabBarRule(enabled));
             Ok(())

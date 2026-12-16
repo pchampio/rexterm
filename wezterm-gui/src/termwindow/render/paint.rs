@@ -511,6 +511,7 @@ impl crate::TermWindow {
         self.paint_split_drag().context("paint_split_drag")?;
         self.paint_window_overview().context("paint_window_overview")?;
         self.paint_modal().context("paint_modal")?;
+        self.paint_image_viewer().context("paint_image_viewer")?;
 
         Ok(())
     }

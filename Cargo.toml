@@ -34,6 +34,23 @@ opt-level = 3
 # Disabled because it breaks builds on Windows
 #split-debuginfo = "unpacked"
 
+# The image viewer decodes, scales and hashes large pictures: keep these fast
+# in the dev profile that the Rex bundle uses.
+[profile.dev.package.image]
+opt-level = 3
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+[profile.dev.package.png]
+opt-level = 3
+[profile.dev.package.fdeflate]
+opt-level = 3
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.crc32fast]
+opt-level = 3
+
 [workspace.dependencies]
 ahash = "0.8"
 anyhow = "1.0"

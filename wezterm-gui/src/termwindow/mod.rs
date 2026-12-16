@@ -70,6 +70,7 @@ use wezterm_term::input::LastMouseClick;
 use wezterm_term::{Alert, Progress, StableRowIndex, TerminalConfiguration, TerminalSize};
 
 pub mod agent_panel;
+pub mod image_viewer;
 pub mod background;
 pub mod box_model;
 pub mod charselect;
@@ -465,6 +466,7 @@ pub struct TermWindow {
     pub strip_hover: Option<tmux_windows::StripHover>,
     /// The agent shells of a tab (agent_panel.rs).
     pub agent_panel: Option<agent_panel::AgentPanel>,
+    pub image_viewer: Option<image_viewer::ImageViewer>,
     /// The zoom animation: the zoomed pane grows from its place in the
     /// layout (in cells) to the whole tab.
     pub zoom_animation: Option<(mux::pane::PaneId, (usize, usize, usize, usize), std::time::Instant)>,
@@ -815,6 +817,7 @@ impl TermWindow {
             popup_drag: None,
             strip_hover: None,
             agent_panel: None,
+            image_viewer: None,
             zoom_animation: None,
             last_layout: None,
             unzoom_animation: None,

@@ -465,20 +465,17 @@ function M.apply(config, wezterm, module_dir)
     local image=false
     for _,suffix in ipairs(image_types) do if ext==suffix then image=true;break end end
     if not image then return false end
+    -- The GUI's own image viewer covers the window (wheel zoom, drag).
     local ok,err=pcall(function()
-      local args={wezterm.executable_dir..'/wezterm','imgcat','--preview'}
-      local env={WEZTERM_PREVIEW_POPUP='1'}
       if context(p) then
         -- The server resolves relative paths against the foreground process.
-        -- Send only a single-use ticket to imgcat, never the bytes via Lua.
-        env.WEZTERM_REX_IMAGE=wezterm.json_encode(call(p,'wezterm.image_preview',{path=path}))
+        -- Send only a single-use ticket to the GUI, never the bytes via Lua.
+        w:preview_image{ticket=wezterm.json_encode(call(p,'wezterm.image_preview',{path=path}))}
       else
         if path:sub(1,2)=='~/' then path=wezterm.home_dir..path:sub(2) end
         if path:sub(1,1)~='/' then path=(cwd(p) or '.')..'/'..path end
-        args[#args+1]='--';args[#args+1]=path
+        w:preview_image{path=path}
       end
-      p:spawn_popup{domain={DomainName='local'},args=args,set_environment_variables=env,
-        cwd=wezterm.home_dir,width=.9,height=.9}
     end)
     if not ok then status.message(wezterm,w,'Cannot preview image: '..tostring(err)) end
     return true
@@ -991,14 +988,15 @@ function M.apply(config, wezterm, module_dir)
   end),act.CompleteSelection('PrimarySelection'))
   -- rex-download FILE... in a Rex shell: the files come to this machine's
   -- /tmp (the shell sets WEZTERM_DOWNLOAD to {"paths":[...]}).
-  wezterm.on('user-var-changed',function(w,p,name,value)
-    if name=='WEZTERM_IMAGE_SAVED' and not context(p) and p:is_popup_visible() then
-      if value:match('^/tmp/[^/]+$') then
-        status.download_started(wezterm,w)
-        status.downloaded(wezterm,w,{value})
-      end
-      return
+  -- Ctrl+S in the image viewer saved the original picture in /tmp.
+  wezterm.on('image-preview-saved',function(w)
+    local path=w:image_preview_saved()
+    if path and path:match('^/tmp/[^/]+$') then
+      status.download_started(wezterm,w)
+      status.downloaded(wezterm,w,{path})
     end
+  end)
+  wezterm.on('user-var-changed',function(w,p,name,value)
     if name~='WEZTERM_DOWNLOAD' or not context(p) or (value or '')=='' then return end
     local ok,request=pcall(wezterm.json_parse,value)
     if not ok or type(request)~='table' or type(request.paths)~='table' then return end
