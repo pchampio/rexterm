@@ -472,6 +472,12 @@ pub struct QuickSelectArguments {
     /// (empty: all of them).
     #[dynamic(default)]
     pub hyperlink_filter: String,
+    /// Look like copy mode's labels (prefix g): the matches in the copy
+    /// mode highlight colors, a red label letter, the state on the pane
+    /// separator; and the pane pauses: it shows the screen as it was when
+    /// the labels came up while the program goes on.
+    #[dynamic(default)]
+    pub copy_mode_look: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, FromDynamic, ToDynamic)]

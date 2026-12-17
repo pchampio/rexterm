@@ -152,8 +152,8 @@ impl UserData for GuiWin {
             })));
             Ok(())
         });
-        // Screen recording of this window to an mp4 file (ffmpeg): its
-        // frames and the OSC 7377 audio. {path=FILE} is optional (default
+        // Screen recording of this window to an mp4 file (built-in H.264 and AAC): its
+        // frames without the tab bar and the OSC 7377 audio. {path=FILE} is optional (default
         // ~/Videos/rexterm-DATE.mp4). Event recording-finished at the end.
         methods.add_method("start_recording", |_, this, args: Option<mlua::Table>| {
             let path = match args {

@@ -50,6 +50,14 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.crc32fast]
 opt-level = 3
+# The recorder's encoders: fdk-aac does not compile below -O2 (its
+# forced inlining fails), and both are slow without optimization.
+[profile.dev.package.fdk-aac-sys]
+opt-level = 3
+[profile.dev.package.openh264-sys2]
+opt-level = 3
+[profile.dev.package.openh264]
+opt-level = 3
 
 [workspace.dependencies]
 ahash = "0.8"

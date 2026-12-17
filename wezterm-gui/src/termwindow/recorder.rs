@@ -1,10 +1,13 @@
 //! Records a window to an mp4 file: what the GPU draws (panes, popups,
-//! images, the tab bar) and the audio that programs play through OSC 7377.
+//! images, not the tab bar) and the audio that programs play through
+//! OSC 7377.
 //!
-//! The GUI copies each painted frame into a pixel buffer (at most 30 times
-//! a second, never waiting for the GPU), and reads the buffer a little later.
-//! A writer thread puts the frames and the mixed audio on one clock and
-//! sends them to ffmpeg (H.264 and AAC).
+//! The GUI copies a painted frame into a pixel buffer (at most 30 times a
+//! second, never waiting for the GPU), and reads the buffer a little later.
+//! Nothing paints while nothing changes, so an idle window costs nothing.
+//! A writer thread encodes each changed frame (H.264, openh264) with its
+//! real time, mixes the audio on the same clock (AAC, fdk-aac), and writes
+//! the mp4 file itself.
 use crate::termwindow::TermWindowNotif;
 use crate::TermWindow;
 use ::window::glium;
@@ -12,25 +15,32 @@ use ::window::glium::texture::{MipmapsOption, Texture2d, UncompressedFloatFormat
 use ::window::glium::uniforms::MagnifySamplerFilter;
 use ::window::glium::{BlitTarget, Surface};
 use ::window::WindowOps;
+use anyhow::{anyhow, Context};
 use mux::window::WindowId as MuxWindowId;
 use std::collections::{HashMap, VecDeque};
-use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[path = "recorder_mp4.rs"]
+mod mp4;
+use mp4::{Mp4Writer, VIDEO_TIMESCALE};
+
+/// The most frames per second that the recording takes.
 pub const FPS: u32 = 30;
 const RATE: u32 = 48_000;
-/// The writer stays this far behind the clock, so that the frames (read
-/// back some milliseconds after their paint) and the audio of a moment are
-/// there before it writes that moment.
+/// The audio of a moment is mixed this long after it: the audio of all
+/// streams for that moment is there by then.
 const LAG: Duration = Duration::from_millis(120);
-/// Frames on their way to the writer; the GUI skips a frame above this.
-const MAX_IN_FLIGHT: usize = 6;
+/// Frames on their way to the writer; the GUI skips a frame above this
+/// (the encoder is behind) and takes a later one.
+const MAX_IN_FLIGHT: usize = 4;
 /// At most this much queued audio per stream (seconds).
 const MAX_QUEUED: usize = 60;
+/// A key frame at least this often, for seeking in the video.
+const KEY_INTERVAL: Duration = Duration::from_secs(2);
 
 /// The recording of each window: its start and its file (Lua
 /// `window:recording()`).
@@ -110,6 +120,23 @@ impl TermWindow {
         }
     }
 
+    /// The rows of the window that the video shows: all but the tab bar
+    /// (the first row and the number of rows, in pixels).
+    fn recorded_rows(&self, height: u32) -> (u32, u32) {
+        if !self.show_tab_bar {
+            return (0, height);
+        }
+        let bar = self.tab_bar_pixel_height().unwrap_or(0.);
+        let border = self.get_os_border();
+        if self.config.tab_bar_at_bottom {
+            let bar_top = (height as f32 - bar - border.bottom.get() as f32).floor().max(0.) as u32;
+            (0, bar_top.min(height))
+        } else {
+            let below = ((border.top.get() as f32 + bar).ceil().max(0.) as u32).min(height);
+            (below, height - below)
+        }
+    }
+
     fn start_recording_impl(&mut self, path: Option<PathBuf>) -> anyhow::Result<()> {
         if self.recorder.is_some() {
             anyhow::bail!("this window is already recording");
@@ -121,8 +148,9 @@ impl TermWindow {
             anyhow::bail!("recording needs front_end = \"OpenGL\"");
         }
         let path = path.unwrap_or_else(default_path);
+        let (_, rows) = self.recorded_rows(self.dimensions.pixel_height as u32);
         let width = (self.dimensions.pixel_width as u32 & !1).max(2);
-        let height = (self.dimensions.pixel_height as u32 & !1).max(2);
+        let height = (rows & !1).max(2);
         let started = Instant::now();
         let (tx, rx) = channel();
         let in_flight = Arc::new(AtomicUsize::new(0));
@@ -133,11 +161,15 @@ impl TermWindow {
                 .map(|p| p.to_string_lossy().into_owned())
                 .map_err(|e| format!("{e:#}"));
             window.notify(TermWindowNotif::Apply(Box::new(move |tw| {
+                // A writer that failed ends the recording.
+                if tw.recorder.as_ref().is_some_and(|r| r.started == started) {
+                    tw.recorder = None;
+                }
                 set_result(mux_window_id, result);
                 tw.emit_window_event("recording-finished", None);
             })));
         };
-        let writer = Writer::spawn(&path, width, height)?;
+        let writer = Writer::new(&path, width, height)?;
         let thread_in_flight = Arc::clone(&in_flight);
         std::thread::Builder::new()
             .name("recorder".into())
@@ -195,7 +227,7 @@ impl TermWindow {
         Ok(())
     }
 
-    /// Ends the recording; ffmpeg writes the rest of the file, then
+    /// Ends the recording; the writer finishes the file, then
     /// `recording-finished` comes. False when nothing records.
     pub fn stop_recording(&mut self) -> bool {
         let Some(mut recorder) = self.recorder.take() else {
@@ -221,9 +253,12 @@ impl TermWindow {
         }
     }
 
-    /// Copies the painted frame (before it is shown) into a pixel buffer.
+    /// Copies the painted frame (before it is shown), without the tab bar,
+    /// into a pixel buffer.
     pub fn recorder_capture(&mut self, frame: &glium::Frame) {
         let Some(gl) = self.gl.clone() else { return };
+        let (width, full_height) = frame.get_dimensions();
+        let (top, height) = self.recorded_rows(full_height);
         let Some(recorder) = self.recorder.as_mut() else {
             return;
         };
@@ -239,7 +274,6 @@ impl TermWindow {
             recorder.missed = true;
             return;
         }
-        let (width, height) = frame.get_dimensions();
         if width == 0 || height == 0 {
             return;
         }
@@ -263,8 +297,15 @@ impl TermWindow {
             }
         }
         let texture = recorder.texture.as_ref().unwrap();
-        // Flipped: the first row of the texture is the top of the window.
-        frame.blit_whole_color_to(
+        // GL counts rows from the bottom. Flipped: the first row of the
+        // texture is the top of the window.
+        frame.blit_color(
+            &glium::Rect {
+                left: 0,
+                bottom: full_height - top - height,
+                width,
+                height,
+            },
             &texture.as_surface(),
             &BlitTarget {
                 left: 0,
@@ -339,211 +380,195 @@ impl Drop for Recorder {
     }
 }
 
-/// The ffmpeg process: video on its stdin, audio on its fd 3.
+/// The encoders and the file.
 struct Writer {
-    child: std::process::Child,
-    video: std::process::ChildStdin,
-    audio: std::fs::File,
-    stderr: std::thread::JoinHandle<String>,
+    mp4: Mp4Writer,
+    video: openh264::encoder::Encoder,
+    audio: fdk_aac::enc::Encoder,
+    audio_out: Vec<u8>,
+    /// Samples per channel in one AAC frame, and the encoder delay.
+    audio_frame: u64,
+    audio_delay: u64,
     path: PathBuf,
     width: u32,
     height: u32,
 }
 
 impl Writer {
-    fn spawn(path: &PathBuf, width: u32, height: u32) -> anyhow::Result<Self> {
-        use std::os::unix::io::FromRawFd;
-        use std::os::unix::process::CommandExt;
-        use std::process::{Command, Stdio};
-
+    fn new(path: &PathBuf, width: u32, height: u32) -> anyhow::Result<Self> {
+        use openh264::encoder::{
+            BitRate, Complexity, EncoderConfig, FrameRate, IntraFramePeriod, QpRange,
+            RateControlMode, UsageType, VuiConfig,
+        };
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).ok();
         }
-        let mut fds = [0; 2];
-        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-            anyhow::bail!("pipe: {}", std::io::Error::last_os_error());
-        }
-        let (read_fd, write_fd) = (fds[0], fds[1]);
-        let audio = unsafe { std::fs::File::from_raw_fd(write_fd) };
-        let size = format!("{width}x{height}");
-        let rate = RATE.to_string();
-        let fps = FPS.to_string();
-        // No probing: the formats are given, and while ffmpeg probes one
-        // input it reads nothing from the other (the writer, blocked on
-        // that one, then never sends what the probe waits for).
-        let raw = ["-thread_queue_size", "64", "-probesize", "32", "-analyzeduration", "0"];
-        let mut command = Command::new("ffmpeg");
-        command
-            .args(["-hide_banner", "-loglevel", "error", "-y"])
-            .args(raw)
-            .args(["-f", "rawvideo", "-pix_fmt", "rgba"])
-            .args(["-video_size", &size, "-framerate", &fps, "-i", "pipe:0"])
-            .args(raw)
-            .args(["-f", "s16le", "-ar", &rate, "-ac", "2"])
-            .args(["-i", "pipe:3", "-map", "0:v", "-map", "1:a"])
-            .args(["-c:v", "libx264", "-preset", "veryfast", "-crf", "20"])
-            .args(["-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k"])
-            .args(["-movflags", "+faststart"])
-            .arg(path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-        unsafe {
-            command.pre_exec(move || {
-                if read_fd == 3 {
-                    let flags = libc::fcntl(3, libc::F_GETFD);
-                    libc::fcntl(3, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
-                } else if libc::dup2(read_fd, 3) < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        let spawned = command.spawn();
-        unsafe { libc::close(read_fd) };
-        let mut child = match spawned {
-            Ok(child) => child,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                anyhow::bail!("ffmpeg is not installed (apt install ffmpeg)")
-            }
-            Err(err) => anyhow::bail!("cannot start ffmpeg: {err:#}"),
-        };
-        let video = child.stdin.take().unwrap();
-        let mut errors = child.stderr.take().unwrap();
-        let stderr = std::thread::spawn(move || {
-            let mut text = String::new();
-            let _ = errors.read_to_string(&mut text);
-            text
-        });
+        let mut mp4 = Mp4Writer::create(path, width, height)
+            .with_context(|| format!("cannot write {}", path.display()))?;
+        // Screen content: sharp text, and cheap frames where little
+        // changed. The quality is kept high (low QP) for small letters.
+        let config = EncoderConfig::new()
+            .usage_type(UsageType::ScreenContentRealTime)
+            .rate_control_mode(RateControlMode::Quality)
+            .bitrate(BitRate::from_bps(8_000_000))
+            .max_frame_rate(FrameRate::from_hz(FPS as f32))
+            .skip_frames(false)
+            .qp(QpRange::new(12, 30))
+            .complexity(Complexity::Low)
+            .intra_frame_period(IntraFramePeriod::auto())
+            .vui(VuiConfig::bt601())
+            .num_threads(1);
+        let video = openh264::encoder::Encoder::with_api_config(openh264::OpenH264API::from_source(), config)
+            .map_err(|e| anyhow!("cannot start the H.264 encoder: {e}"))?;
+        let audio = fdk_aac::enc::Encoder::new(fdk_aac::enc::EncoderParams {
+            bit_rate: fdk_aac::enc::BitRate::VbrHigh,
+            sample_rate: RATE,
+            transport: fdk_aac::enc::Transport::Raw,
+            channels: fdk_aac::enc::ChannelMode::Stereo,
+            audio_object_type: fdk_aac::enc::AudioObjectType::Mpeg4LowComplexity,
+        })
+        .map_err(|e| anyhow!("cannot start the AAC encoder: {e}"))?;
+        let info = audio.info().map_err(|e| anyhow!("AAC encoder: {e}"))?;
+        let config_len = (info.confSize as usize).min(info.confBuf.len());
+        mp4.set_audio_config(&info.confBuf[..config_len], RATE, info.frameLength, info.nDelay);
         Ok(Self {
-            child,
+            mp4,
             video,
             audio,
-            stderr,
+            audio_out: vec![0; (info.maxOutBufBytes as usize).max(8192)],
+            audio_frame: info.frameLength.max(1) as u64,
+            audio_delay: info.nDelay as u64,
             path: path.clone(),
             width,
             height,
         })
     }
 
-    fn run(self, rx: Receiver<Msg>, in_flight: Arc<AtomicUsize>, start: Instant) -> anyhow::Result<PathBuf> {
-        let Writer {
-            mut child,
-            mut video,
-            mut audio,
-            stderr,
-            path,
-            width,
-            height,
-        } = self;
-        // The pipes get their own threads: ffmpeg reads its two inputs at
-        // its own pace, and one full pipe must not stop the other.
-        // Few frames wait: a 4K frame is 33 MB. When ffmpeg is slower than
-        // the clock, the GUI skips frames (in_flight) instead.
-        let (video_tx, video_rx) = sync_channel::<Arc<Vec<u8>>>(3);
-        let (audio_tx, audio_rx) = sync_channel::<Vec<u8>>(2 * FPS as usize);
-        let video_thread = std::thread::spawn(move || {
-            while let Ok(frame) = video_rx.recv() {
-                if video.write_all(&frame).is_err() {
-                    break;
-                }
-            }
-        });
-        let audio_thread = std::thread::spawn(move || {
-            while let Ok(samples) = audio_rx.recv() {
-                if audio.write_all(&samples).is_err() {
-                    break;
-                }
-            }
-        });
-
-        let tick = Duration::from_secs(1) / FPS;
-        let per_tick = (RATE / FPS) as usize;
-        let black: Arc<Vec<u8>> = Arc::new(
-            std::iter::repeat([0u8, 0, 0, 255])
-                .take((width * height) as usize)
-                .flatten()
-                .collect(),
-        );
-        let mut current = black;
-        let mut frames: VecDeque<(Instant, Arc<Vec<u8>>)> = VecDeque::new();
+    fn run(mut self, rx: Receiver<Msg>, in_flight: Arc<AtomicUsize>, start: Instant) -> anyhow::Result<PathBuf> {
+        let frame = self.audio_frame;
+        // Audio block k: the samples [k * frame, (k + 1) * frame).
+        let block_time = |k: u64| start + Duration::from_nanos(k * frame * 1_000_000_000 / RATE as u64);
         let mut mixer = Mixer::default();
         let mut stop_at: Option<Instant> = None;
-        let mut broken = false;
-        let handle = |msg: Msg,
-                          frames: &mut VecDeque<(Instant, Arc<Vec<u8>>)>,
-                          mixer: &mut Mixer,
-                          stop_at: &mut Option<Instant>| match msg {
-            Msg::Frame {
-                t,
-                width: w,
-                height: h,
-                rgba,
-            } => {
-                in_flight.fetch_sub(1, Ordering::Relaxed);
-                // Only the last frame of a tick is shown.
-                let index = |t: Instant| t.saturating_duration_since(start).as_nanos() / tick.as_nanos();
-                if frames.back().is_some_and(|(last, _)| index(*last) == index(t)) {
-                    frames.pop_back();
+        let mut k = 0u64;
+        let mut last: Option<Vec<u8>> = None;
+        let mut last_key: Option<Duration> = None;
+        loop {
+            let now = Instant::now();
+            while block_time(k + 1) + LAG <= now && stop_at.map_or(true, |s| block_time(k) < s) {
+                self.audio_block(&mut mixer, k)?;
+                k += 1;
+            }
+            if let Some(stop) = stop_at {
+                // Everything came before the stop: the rest of the audio.
+                while block_time(k) < stop {
+                    self.audio_block(&mut mixer, k)?;
+                    k += 1;
                 }
-                frames.push_back((t, Arc::new(fit(rgba, w, h, width, height))));
-            }
-            Msg::Audio { t, key, event } => {
-                let at = (t.saturating_duration_since(start).as_secs_f64() * RATE as f64) as u64;
-                mixer.push(at, key, event);
-            }
-            Msg::Stop { t } => *stop_at = Some(t),
-        };
-        for k in 0u32.. {
-            let tick_end = start + tick * (k + 1);
-            let deadline = tick_end + LAG;
-            loop {
-                let now = Instant::now();
-                let msg = if now >= deadline {
-                    match rx.try_recv() {
-                        Ok(msg) => msg,
-                        Err(TryRecvError::Empty) => break,
-                        Err(TryRecvError::Disconnected) => {
-                            stop_at.get_or_insert(now);
-                            break;
-                        }
-                    }
-                } else {
-                    match rx.recv_timeout(deadline - now) {
-                        Ok(msg) => msg,
-                        Err(RecvTimeoutError::Timeout) => break,
-                        Err(RecvTimeoutError::Disconnected) => {
-                            stop_at.get_or_insert(now);
-                            break;
-                        }
-                    }
-                };
-                handle(msg, &mut frames, &mut mixer, &mut stop_at);
-            }
-            while frames.front().is_some_and(|(t, _)| *t < tick_end) {
-                current = frames.pop_front().unwrap().1;
-            }
-            let samples = mixer.mix(k as u64 * per_tick as u64, per_tick);
-            if video_tx.send(Arc::clone(&current)).is_err() || audio_tx.send(samples).is_err() {
-                broken = true;
                 break;
             }
-            if stop_at.is_some_and(|s| tick_end >= s) {
-                break;
+            let deadline = block_time(k + 1) + LAG;
+            let msg = match rx.recv_timeout(deadline.saturating_duration_since(now)) {
+                Ok(msg) => msg,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => {
+                    stop_at = Some(Instant::now());
+                    continue;
+                }
+            };
+            match msg {
+                Msg::Frame {
+                    t,
+                    width,
+                    height,
+                    rgba,
+                } => {
+                    in_flight.fetch_sub(1, Ordering::Relaxed);
+                    let rgba = fit(rgba, width, height, self.width, self.height);
+                    // A paint that changed nothing (a blink back, the tab
+                    // bar) adds nothing: the frame before stays longer.
+                    if last.as_ref() == Some(&rgba) {
+                        continue;
+                    }
+                    self.video_frame(&rgba, t.saturating_duration_since(start), &mut last_key)?;
+                    last = Some(rgba);
+                }
+                Msg::Audio { t, key, event } => {
+                    let at = (t.saturating_duration_since(start).as_secs_f64() * RATE as f64) as u64;
+                    mixer.push(at, key, event);
+                }
+                Msg::Stop { t } => stop_at = Some(t),
             }
         }
-        drop(video_tx);
-        drop(audio_tx);
-        let _ = video_thread.join();
-        let _ = audio_thread.join();
-        let status = child.wait()?;
-        let errors = stderr.join().unwrap_or_default();
-        if !status.success() || broken {
-            let last = errors.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("");
-            anyhow::bail!("ffmpeg failed ({status}): {last}");
+        let end = stop_at.unwrap_or_else(Instant::now).saturating_duration_since(start);
+        if self.mp4.video_frames() == 0 {
+            let black: Vec<u8> = [0u8, 0, 0, 255].repeat((self.width * self.height) as usize);
+            self.video_frame(&black, Duration::ZERO, &mut last_key)?;
         }
+        // Silence pushes the last audio through the encoder delay; the edit
+        // list hides it.
+        let silence = vec![0i16; 2 * frame as usize];
+        for _ in 0..(self.audio_delay / frame + 2) {
+            self.encode_audio(&silence)?;
+        }
+        let path = self.path.clone();
+        self.mp4
+            .finish(ticks(end))
+            .with_context(|| format!("cannot write {}", path.display()))?;
         Ok(path)
     }
+
+    fn video_frame(&mut self, rgba: &[u8], at: Duration, last_key: &mut Option<Duration>) -> anyhow::Result<()> {
+        use openh264::formats::{RgbaSliceU8, YUVBuffer};
+        let started = Instant::now();
+        // The first frame shows from the start of the recording.
+        let time = if self.mp4.video_frames() == 0 { 0 } else { ticks(at) };
+        if last_key.map_or(true, |key| at.saturating_sub(key) >= KEY_INTERVAL) {
+            self.video.force_intra_frame();
+            *last_key = Some(at);
+        }
+        let yuv = YUVBuffer::from_rgba8_source(RgbaSliceU8::new(
+            rgba,
+            (self.width as usize, self.height as usize),
+        ));
+        let stream = self
+            .video
+            .encode_at(&yuv, openh264::Timestamp::from_millis(at.as_millis() as u64))
+            .map_err(|e| anyhow!("H.264 encoder: {e}"))?;
+        let layers: Vec<_> = (0..stream.num_layers()).filter_map(|l| stream.layer(l)).collect();
+        let nals: Vec<&[u8]> = layers
+            .iter()
+            .flat_map(|layer| (0..layer.nal_count()).filter_map(move |n| layer.nal_unit(n)))
+            .collect();
+        self.mp4
+            .write_video(&nals, time)
+            .with_context(|| format!("cannot write {}", self.path.display()))?;
+        log::debug!("recorder: encode took {:?}", started.elapsed());
+        Ok(())
+    }
+
+    fn audio_block(&mut self, mixer: &mut Mixer, k: u64) -> anyhow::Result<()> {
+        let samples = mixer.mix(k * self.audio_frame, self.audio_frame as usize);
+        self.encode_audio(&samples)
+    }
+
+    fn encode_audio(&mut self, samples: &[i16]) -> anyhow::Result<()> {
+        let info = self
+            .audio
+            .encode(samples, &mut self.audio_out)
+            .map_err(|e| anyhow!("AAC encoder: {e}"))?;
+        if info.output_size > 0 {
+            self.mp4
+                .write_audio(&self.audio_out[..info.output_size])
+                .with_context(|| format!("cannot write {}", self.path.display()))?;
+        }
+        Ok(())
+    }
+}
+
+/// A time of the recording in the units of the video track.
+fn ticks(at: Duration) -> u64 {
+    (at.as_nanos() * VIDEO_TIMESCALE as u128 / 1_000_000_000) as u64
 }
 
 /// The frame at the size of the video: cut by one pixel (odd sizes), or
@@ -668,8 +693,8 @@ impl Mixer {
         }
     }
 
-    /// The samples from `start` (s16le stereo, `count` frames).
-    fn mix(&mut self, start: u64, count: usize) -> Vec<u8> {
+    /// The samples from `start` (stereo, interleaved, `count` frames).
+    fn mix(&mut self, start: u64, count: usize) -> Vec<i16> {
         let mut sum = vec![[0f32; 2]; count];
         for voice in self.voices.values_mut() {
             if voice.cursor < start {
@@ -687,13 +712,9 @@ impl Mixer {
             voice.cursor += take as u64;
         }
         self.voices.retain(|_, v| !(v.ended && v.queue.is_empty()));
-        let mut out = Vec::with_capacity(count * 4);
-        for frame in sum {
-            for s in frame {
-                out.extend_from_slice(&((s.clamp(-1., 1.) * 32767.) as i16).to_le_bytes());
-            }
-        }
-        out
+        sum.iter()
+            .flat_map(|frame| frame.map(|s| (s.clamp(-1., 1.) * 32767.) as i16))
+            .collect()
     }
 }
 
@@ -705,8 +726,8 @@ mod tests {
         samples.iter().flat_map(|s| s.to_le_bytes()).collect()
     }
 
-    fn left(out: &[u8]) -> Vec<i16> {
-        out.chunks_exact(4).map(|f| i16::from_le_bytes([f[0], f[1]])).collect()
+    fn left(out: &[i16]) -> Vec<i16> {
+        out.chunks_exact(2).map(|f| f[0]).collect()
     }
 
     #[test]

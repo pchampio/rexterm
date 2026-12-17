@@ -36,7 +36,8 @@ jobs:
             pkg-config cmake python3 libssl-dev libfontconfig1-dev libxcb1-dev libxcb-render0-dev \
             libxcb-shape0-dev libxcb-xfixes0-dev libxcb-keysyms1-dev libxcb-image0-dev libxcb-util-dev \
             libxcb-icccm4-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libegl1-mesa-dev \
-            libdbus-1-dev libx11-xcb-dev libxcb-ewmh-dev libxcb-randr0-dev libxcb-xkb-dev xorg-dev clang
+            libdbus-1-dev libx11-xcb-dev libxcb-ewmh-dev libxcb-randr0-dev libxcb-xkb-dev xorg-dev clang \
+            nasm
 
       - name: Rust 1.99.1
         run: |

@@ -89,3 +89,69 @@ where
 
     (tw_tab, Box::pin(future))
 }
+
+/// A paused screen: the rows of the viewport when the labels came up.
+/// While the labels show, the overlay paints these rows (with its marks)
+/// and not what the program writes now; the program keeps running.
+pub struct FrozenScreen {
+    pub dims: mux::renderable::RenderableDimensions,
+    pub top: wezterm_term::StableRowIndex,
+    pub lines: Vec<wezterm_term::Line>,
+}
+
+impl FrozenScreen {
+    pub fn capture(pane: &Arc<dyn Pane>, viewport: Option<wezterm_term::StableRowIndex>) -> Self {
+        let dims = pane.get_dimensions();
+        let top = viewport.unwrap_or(dims.physical_top);
+        let (top, lines) = pane.get_lines(top..top + dims.viewport_rows as wezterm_term::StableRowIndex);
+        Self { dims, top, lines }
+    }
+
+    fn row(&self, y: wezterm_term::StableRowIndex) -> Option<&wezterm_term::Line> {
+        <usize as std::convert::TryFrom<_>>::try_from(y - self.top).ok().and_then(|i| self.lines.get(i))
+    }
+
+    /// The rows of `range`: the paused ones, and the pane's own outside them.
+    pub fn get_lines(
+        &self,
+        pane: &Arc<dyn Pane>,
+        range: std::ops::Range<wezterm_term::StableRowIndex>,
+    ) -> (wezterm_term::StableRowIndex, Vec<wezterm_term::Line>) {
+        if range.clone().all(|y| self.row(y).is_some()) {
+            return (range.start, range.map(|y| self.row(y).unwrap().clone()).collect());
+        }
+        let (first, mut lines) = pane.get_lines(range);
+        for (i, line) in lines.iter_mut().enumerate() {
+            if let Some(paused) = self.row(first + i as wezterm_term::StableRowIndex) {
+                *line = paused.clone();
+            }
+        }
+        (first, lines)
+    }
+
+    /// The text from (start_x, start_y) to (end_x, end_y) (exclusive), as
+    /// it shows on the paused screen. `joined`: no line break between rows.
+    pub fn text(
+        &self,
+        start: (usize, wezterm_term::StableRowIndex),
+        end: (usize, wezterm_term::StableRowIndex),
+        joined: bool,
+    ) -> Option<String> {
+        let mut text = String::new();
+        for y in start.1..=end.1 {
+            let line = self.row(y)?;
+            let from = if y == start.1 { start.0 } else { 0 };
+            let to = if y == end.1 { end.0 } else { line.len() };
+            let part = line.columns_as_str(from..to.max(from));
+            if y == end.1 {
+                text.push_str(part.trim_end());
+            } else {
+                text.push_str(&part);
+                if !joined && !line.last_cell_was_wrapped() {
+                    text.push('\n');
+                }
+            }
+        }
+        Some(text)
+    }
+}

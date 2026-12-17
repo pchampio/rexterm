@@ -69,6 +69,12 @@ impl super::TermWindow {
 
     /// Returns the selection text only
     pub fn selection_text(&self, pane: &Arc<dyn Pane>) -> String {
+        let range = self.selection(pane.pane_id()).range;
+        if let Some((chosen, text)) = self.pane_state(pane.pane_id()).frozen_selection_text.as_ref() {
+            if range == Some(*chosen) {
+                return text.clone();
+            }
+        }
         let mut s = String::new();
         let rectangular = self.selection(pane.pane_id()).rectangular;
         let command_selection = self.pane_state(pane.pane_id()).overlay.as_ref()

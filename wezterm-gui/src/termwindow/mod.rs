@@ -244,6 +244,9 @@ pub struct PaneState {
 
     bell_start: Option<Instant>,
     pub mouse_terminal_coords: Option<(ClickPosition, StableRowIndex)>,
+    /// A label chose this selection on a paused screen: its text as it
+    /// showed then (the program may have written over it since).
+    pub frozen_selection_text: Option<(crate::selection::SelectionRange, String)>,
 }
 
 /// Data used when synchronously formatting pane and window titles

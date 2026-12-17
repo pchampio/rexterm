@@ -49,6 +49,8 @@ emojis.workspace = true
 env-bootstrap.workspace = true
 euclid.workspace = true
 fastrand.workspace = true
+# Screen recording: H.264 video and AAC audio, built from source.
+fdk-aac = "0.8"
 filedescriptor.workspace = true
 finl_unicode.workspace = true
 frecency.workspace = true
@@ -66,6 +68,7 @@ mlua = {workspace=true, features=["send", "serialize"]}
 mux-lua.workspace = true
 mux.workspace = true
 nucleo-matcher.workspace = true
+openh264 = "0.9"
 ordered-float.workspace = true
 parking_lot.workspace = true
 portable-pty = { workspace=true, features = ["serde_support"]}

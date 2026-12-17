@@ -12,8 +12,9 @@ impl crate::TermWindow {
     pub fn paint_pane_mode_status(&mut self, pos: &PositionedPane, layers: &mut TripleLayerQuadAllocator) -> anyhow::Result<()> {
         if !self.config.copy_mode_pane_status { return Ok(()); }
         let is_copy = pos.pane.downcast_ref::<crate::overlay::CopyOverlay>().is_some();
-        let is_click_copy = pos.pane.downcast_ref::<crate::overlay::QuickSelectOverlay>().is_some_and(|q| q.is_click_copy());
-        if !is_copy && !is_click_copy { return Ok(()); }
+        // Quick select: click copy, or labels with copy mode's look.
+        let select_status = pos.pane.downcast_ref::<crate::overlay::QuickSelectOverlay>().and_then(|q| q.pane_status());
+        if !is_copy && select_status.is_none() { return Ok(()); }
         let border = self.get_os_border();
         let (pad_left, pad_top) = self.padding_left_top();
         let cw = self.render_metrics.cell_size.width as f32;
@@ -36,7 +37,8 @@ impl crate::TermWindow {
             copy.status_line(cols)
         } else {
             let mut line = Line::new(0);
-            crate::overlay::copy::render_pane_status(&mut line, cols, " CLICK COPY ", "");
+            let (left, right) = select_status.unwrap_or_default();
+            crate::overlay::copy::render_pane_status(&mut line, cols, &left, &right);
             (line, None)
         };
         let x = floating.map(|(x, _, _)| x).unwrap_or(border.left.get() as f32 + pad_left + pos.left as f32 * cw);

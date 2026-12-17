@@ -260,12 +260,17 @@ pub const CLICK_COPY_LABEL: &str = "click-copy";
 pub struct QuickSelectOverlay {
     renderer: Mutex<QuickSelectRenderable>,
     delegate: Arc<dyn Pane>,
+    /// copy_mode_look: the screen as it was when the labels came up.
+    frozen: Option<Arc<super::FrozenScreen>>,
 }
 
 #[derive(Debug)]
 struct MatchResult {
     range: Range<usize>,
     label: String,
+    /// The index of the result, and whether this row is its first.
+    index: usize,
+    first: bool,
 }
 
 struct QuickSelectRenderable {
@@ -297,6 +302,7 @@ struct QuickSelectRenderable {
 
     config: ConfigHandle,
     args: QuickSelectArguments,
+    frozen: Option<Arc<super::FrozenScreen>>,
 }
 
 impl QuickSelectOverlay {
@@ -344,6 +350,10 @@ impl QuickSelectOverlay {
         let pattern = Pattern::Regex(pattern);
 
         let window = term_window.window.clone().unwrap();
+        let frozen = args
+            .copy_mode_look
+            .then(|| Arc::new(super::FrozenScreen::capture(pane, viewport)));
+        let dims = frozen.as_ref().map_or(dims, |f| f.dims);
         let mut renderer = QuickSelectRenderable {
             delegate: Arc::clone(pane),
             pattern,
@@ -362,6 +372,7 @@ impl QuickSelectOverlay {
             height: dims.viewport_rows,
             config,
             args: args.clone(),
+            frozen: frozen.clone(),
         };
 
         let search_row = renderer.compute_search_row();
@@ -371,7 +382,23 @@ impl QuickSelectOverlay {
         Arc::new(QuickSelectOverlay {
             renderer: Mutex::new(renderer),
             delegate: Arc::clone(pane),
+            frozen,
         })
+    }
+
+    /// The text of the pane separator while this overlay shows (with
+    /// copy_mode_pane_status): click copy, or a copy mode look.
+    pub fn pane_status(&self) -> Option<(String, String)> {
+        let r = self.renderer.lock();
+        if r.is_click_copy() {
+            return Some((" CLICK COPY ".to_string(), String::new()));
+        }
+        if !r.copy_look() {
+            return None;
+        }
+        let name = if r.args.label.is_empty() { "select" } else { &r.args.label };
+        let typed = if r.selection.is_empty() { String::new() } else { format!(" {} ", r.selection) };
+        Some((format!(" {} ", name.to_uppercase()), typed))
     }
 
     pub fn is_click_copy(&self) -> bool {
@@ -456,7 +483,7 @@ impl Pane for QuickSelectOverlay {
             (KeyCode::PageUp, KeyModifiers::NONE) => {
                 // Skip this page of matches and move up to the first match from
                 // the prior page.
-                let dims = self.delegate.get_dimensions();
+                let dims = self.get_dimensions();
                 let mut r = self.renderer.lock();
                 if let Some(cur) = r.result_pos {
                     let top = r.viewport.unwrap_or(dims.physical_top);
@@ -475,7 +502,7 @@ impl Pane for QuickSelectOverlay {
             (KeyCode::PageDown, KeyModifiers::NONE) => {
                 // Skip this page of matches and move down to the first match from
                 // the next page.
-                let dims = self.delegate.get_dimensions();
+                let dims = self.get_dimensions();
                 let mut r = self.renderer.lock();
                 if let Some(cur) = r.result_pos {
                     let top = r.viewport.unwrap_or(dims.physical_top);
@@ -582,7 +609,7 @@ impl Pane for QuickSelectOverlay {
             y: renderer.compute_search_row(),
             shape: termwiz::surface::CursorShape::SteadyBlock,
             // Click copy has no search input: its bar is only an indicator.
-            visibility: if renderer.is_click_copy() {
+            visibility: if renderer.is_click_copy() || renderer.copy_look() {
                 termwiz::surface::CursorVisibility::Hidden
             } else {
                 termwiz::surface::CursorVisibility::Visible
@@ -599,7 +626,12 @@ impl Pane for QuickSelectOverlay {
         lines: Range<StableRowIndex>,
         seqno: SequenceNo,
     ) -> RangeSet<StableRowIndex> {
-        let mut dirty = self.delegate.get_changed_since(lines.clone(), seqno);
+        // A paused screen changes only where the overlay draws.
+        let mut dirty = if self.frozen.is_some() {
+            RangeSet::default()
+        } else {
+            self.delegate.get_changed_since(lines.clone(), seqno)
+        };
         dirty.add_set(&self.renderer.lock().dirty_results);
         dirty.intersection_with_range(lines)
     }
@@ -633,15 +665,20 @@ impl Pane for QuickSelectOverlay {
             renderer: &'a mut QuickSelectRenderable,
         }
 
-        self.delegate.with_lines_mut(
-            lines,
-            &mut OverlayLines {
-                with_lines,
-                dims,
-                search_row,
-                renderer: &mut *renderer,
-            },
-        );
+        let mut overlay = OverlayLines {
+            with_lines,
+            dims,
+            search_row,
+            renderer: &mut *renderer,
+        };
+        match &self.frozen {
+            Some(frozen) => {
+                let (first, mut paused) = frozen.get_lines(&self.delegate, lines);
+                let mut refs: Vec<&mut Line> = paused.iter_mut().collect();
+                overlay.with_lines_mut(first, &mut refs);
+            }
+            None => self.delegate.with_lines_mut(lines, &mut overlay),
+        }
 
         impl<'a> WithPaneLines for OverlayLines<'a> {
             fn with_lines_mut(&mut self, first_row: StableRowIndex, lines: &mut [&mut Line]) {
@@ -658,13 +695,17 @@ impl Pane for QuickSelectOverlay {
                 let lowered_prefix = self.renderer.selection.to_lowercase();
                 for (idx, line) in lines.iter_mut().enumerate() {
                     let mut line: Line = line.clone();
-                    if disable_attr {
+                    if disable_attr && !self.renderer.copy_look() {
                         remove_styling_keep_images(&mut line);
                         line.clear_appdata();
                     }
                     let stable_idx = idx as StableRowIndex + first_row;
                     self.renderer.dirty_results.remove(stable_idx);
-                    if stable_idx == self.search_row && !(config.copy_mode_pane_status && self.renderer.is_click_copy()) {
+                    if self.renderer.copy_look() {
+                        if self.renderer.paint_copy_look(&mut line, stable_idx) {
+                            line.clear_appdata();
+                        }
+                    } else if stable_idx == self.search_row && !(config.copy_mode_pane_status && self.renderer.is_click_copy()) {
                         // Replace with search UI
                         self.renderer.render_bar(&mut line, self.dims.cols);
                         self.renderer.last_bar_pos = Some(self.search_row);
@@ -737,7 +778,10 @@ impl Pane for QuickSelectOverlay {
         renderer.check_for_resize();
         let dims = self.get_dimensions();
 
-        let (top, mut lines) = self.delegate.get_lines(lines);
+        let (top, mut lines) = match &self.frozen {
+            Some(frozen) => frozen.get_lines(&self.delegate, lines),
+            None => self.delegate.get_lines(lines),
+        };
         let colors = renderer.config.resolved_palette.clone();
         let disable_attr = renderer.config.quick_select_remove_styling;
 
@@ -746,12 +790,14 @@ impl Pane for QuickSelectOverlay {
         // For rows with search results, we want to highlight the matching ranges
         let search_row = renderer.compute_search_row();
         for (idx, line) in lines.iter_mut().enumerate() {
-            if disable_attr {
+            if disable_attr && !renderer.copy_look() {
                 remove_styling_keep_images(line);
             }
             let stable_idx = idx as StableRowIndex + top;
             renderer.dirty_results.remove(stable_idx);
-            if stable_idx == search_row && !(renderer.config.copy_mode_pane_status && renderer.is_click_copy()) {
+            if renderer.copy_look() {
+                renderer.paint_copy_look(line, stable_idx);
+            } else if stable_idx == search_row && !(renderer.config.copy_mode_pane_status && renderer.is_click_copy()) {
                 // Replace with search UI
                 renderer.render_bar(line, dims.cols);
                 renderer.last_bar_pos = Some(search_row);
@@ -809,7 +855,10 @@ impl Pane for QuickSelectOverlay {
     }
 
     fn get_dimensions(&self) -> RenderableDimensions {
-        self.delegate.get_dimensions()
+        match &self.frozen {
+            Some(frozen) => frozen.dims,
+            None => self.delegate.get_dimensions(),
+        }
     }
 }
 
@@ -844,9 +893,16 @@ fn paint_chosen(cells: &mut [Cell], range: Range<usize>, colors: &config::Palett
 /// (imgcat) are content, not styling: keep them visible in the overlay.
 /// The hyperlinks (OSC 8) of the rows in `range`: one match for each link,
 /// over the rows that it wraps on, with its URL.
-fn hyperlink_matches(pane: &Arc<dyn Pane>, range: Range<StableRowIndex>) -> Vec<(SearchResult, String)> {
+fn hyperlink_matches(
+    pane: &Arc<dyn Pane>,
+    range: Range<StableRowIndex>,
+    frozen: Option<&super::FrozenScreen>,
+) -> Vec<(SearchResult, String)> {
     const FIRST_ID: usize = 1 << 30;
-    let (first, lines) = pane.get_lines(range);
+    let (first, lines) = match frozen {
+        Some(frozen) => frozen.get_lines(pane, range),
+        None => pane.get_lines(range),
+    };
     let mut found: Vec<(SearchResult, String)> = vec![];
     let mut ids: HashMap<String, usize> = HashMap::new();
     for (index, line) in lines.iter().enumerate() {
@@ -904,6 +960,72 @@ impl QuickSelectRenderable {
         self.args.label == CLICK_COPY_LABEL
     }
 
+    /// copy_mode_look with the state on the pane separator: no bar row.
+    fn copy_look(&self) -> bool {
+        self.args.copy_mode_look && self.config.copy_mode_pane_status
+    }
+
+    fn dims(&self) -> RenderableDimensions {
+        match &self.frozen {
+            Some(frozen) => frozen.dims,
+            None => self.delegate.get_dimensions(),
+        }
+    }
+
+    /// The matches of a row as copy mode's labels show them (prefix g): the
+    /// copy mode highlight (the current match in the active one), and the
+    /// label in red on the first cells. True when the row has matches.
+    fn paint_copy_look(&self, line: &mut Line, stable_idx: StableRowIndex) -> bool {
+        let Some(matches) = self.by_line.get(&stable_idx) else {
+            return false;
+        };
+        let colors = &self.config.resolved_palette;
+        let typed = self.selection.to_lowercase();
+        for m in matches {
+            if let Some(chosen) = &self.chosen {
+                if &m.label == chosen {
+                    paint_chosen(line.cells_mut_for_attr_changes_only(), m.range.clone(), colors);
+                }
+                continue;
+            }
+            if !label_matches_selection(&m.label, &typed) {
+                continue;
+            }
+            let (bg, fg) = if self.result_pos == Some(m.index) {
+                (
+                    colors.copy_mode_active_highlight_bg.unwrap_or(AnsiColor::Yellow.into()),
+                    colors.copy_mode_active_highlight_fg.unwrap_or(AnsiColor::Black.into()),
+                )
+            } else {
+                (
+                    colors.copy_mode_inactive_highlight_bg.unwrap_or(AnsiColor::Fuchsia.into()),
+                    colors.copy_mode_inactive_highlight_fg.unwrap_or(AnsiColor::Black.into()),
+                )
+            };
+            for cell_idx in m.range.clone() {
+                if let Some(cell) = line.cells_mut_for_attr_changes_only().get_mut(cell_idx) {
+                    cell.attrs_mut().set_background(bg).set_foreground(fg).set_reverse(false);
+                }
+            }
+            if m.first {
+                for (i, c) in m.label.chars().enumerate() {
+                    let x = m.range.start + i;
+                    let mut attr = line
+                        .get_cell(x)
+                        .map(|cell| cell.attrs().clone())
+                        .unwrap_or_default();
+                    attr.set_background(bg)
+                        .set_foreground(AnsiColor::Maroon)
+                        .set_intensity(Intensity::Bold)
+                        .set_underline(termwiz::cell::Underline::Single)
+                        .set_reverse(false);
+                    line.set_cell(x, Cell::new(c, attr), SEQ_ZERO);
+                }
+            }
+        }
+        true
+    }
+
     fn render_bar(&self, line: &mut Line, cols: usize) {
         if self.is_click_copy() {
             if self.config.copy_mode_pane_status {
@@ -940,7 +1062,7 @@ impl QuickSelectRenderable {
     }
 
     fn compute_search_row(&self) -> StableRowIndex {
-        let dims = self.delegate.get_dimensions();
+        let dims = self.dims();
         let top = self.viewport.unwrap_or_else(|| dims.physical_top);
         let bottom = (top + dims.viewport_rows as StableRowIndex).saturating_sub(1);
         bottom
@@ -969,7 +1091,7 @@ impl QuickSelectRenderable {
     }
 
     fn set_viewport(&self, row: Option<StableRowIndex>) {
-        let dims = self.delegate.get_dimensions();
+        let dims = self.dims();
         let pane_id = self.delegate.pane_id();
         self.window
             .notify(TermWindowNotif::Apply(Box::new(move |term_window| {
@@ -978,7 +1100,7 @@ impl QuickSelectRenderable {
     }
 
     fn check_for_resize(&mut self) {
-        let dims = self.delegate.get_dimensions();
+        let dims = self.dims();
         if dims.cols == self.width && dims.viewport_rows == self.height {
             return;
         }
@@ -1059,6 +1181,8 @@ impl QuickSelectRenderable {
                 let result = MatchResult {
                     range,
                     label: label.clone(),
+                    index: result_index,
+                    first: idx == res.start_y,
                 };
 
                 let matches = self.by_line.entry(idx).or_insert_with(|| vec![]);
@@ -1092,8 +1216,9 @@ impl QuickSelectRenderable {
             let filter = self.args.hyperlink_filter.clone();
             let scope = self.args.scope_lines;
             let viewport = self.viewport;
+            let frozen = self.frozen.clone();
             promise::spawn::spawn(async move {
-                let dims = pane.get_dimensions();
+                let dims = frozen.as_ref().map_or_else(|| pane.get_dimensions(), |f| f.dims);
                 let scope = scope.unwrap_or(1000).max(dims.viewport_rows);
                 let top = viewport.unwrap_or(dims.physical_top);
                 let range = top.saturating_sub(scope as StableRowIndex)
@@ -1102,7 +1227,7 @@ impl QuickSelectRenderable {
                 let mut results = pane.search(pattern, range.clone(), limit).await?;
                 let mut links = HashMap::new();
                 if hyperlinks {
-                    let mut found = hyperlink_matches(&pane, range);
+                    let mut found = hyperlink_matches(&pane, range, frozen.as_deref());
                     if !filter.is_empty() {
                         let filter = regex::Regex::new(&filter)?;
                         found.retain(|(_, uri)| filter.is_match(uri));
@@ -1178,6 +1303,11 @@ impl QuickSelectRenderable {
         let paste = paste && !self.args.disable_paste;
         let result = self.results[n].clone();
         let link = self.links.get(&(result.start_y, result.start_x)).cloned();
+        // On a paused screen: the text as it showed, not what the program
+        // wrote over it since.
+        let paused_text = self.frozen.as_ref().and_then(|frozen| {
+            frozen.text((result.start_x, result.start_y), (result.end_x, result.end_y), true)
+        });
 
         let pane_id = self.delegate.pane_id();
         let action = self.args.action.clone();
@@ -1205,6 +1335,9 @@ impl QuickSelectRenderable {
                         selection.seqno = pane.get_current_seqno();
                         selection.joined_range = selection.range;
                     }
+                    let range = term_window.selection(pane_id).range;
+                    term_window.pane_state(pane_id).frozen_selection_text =
+                        range.zip(paused_text);
 
                     let text = term_window.selection_text(&pane);
                     if let Some(link) = link {

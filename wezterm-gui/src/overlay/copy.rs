@@ -103,6 +103,8 @@ pub struct CopyOverlay {
     delegate: Arc<dyn Pane>,
     render: Arc<Mutex<CopyRenderable>>,
     writer: Mutex<SearchOverlayPatternWriter>,
+    /// While the labels of LabelMatches show: the screen as it was then.
+    frozen: Arc<Mutex<Option<Arc<super::FrozenScreen>>>>,
 }
 
 impl CopyOverlay {
@@ -225,6 +227,8 @@ struct CopyRenderable {
     match_labels: bool,
     /// A label was chosen: do o (false) or O (true) on its match.
     label_open: Option<bool>,
+    /// The paused screen while the labels show (shared with the overlay).
+    frozen: Arc<Mutex<Option<Arc<super::FrozenScreen>>>>,
 }
 
 struct Searching {
@@ -325,7 +329,9 @@ impl CopyOverlay {
             label_matches_pending: false,
             match_labels: false,
             label_open: None,
+            frozen: Arc::new(Mutex::new(None)),
         };
+        let frozen = Arc::clone(&render.frozen);
 
         let search_row = render.compute_search_row();
         render.dirty_results.add(search_row);
@@ -340,6 +346,7 @@ impl CopyOverlay {
             delegate: Arc::clone(pane),
             render: shared_render,
             writer: Mutex::new(writer),
+            frozen,
         }))
     }
 
@@ -504,6 +511,11 @@ impl CopyRenderable {
     }
 
     fn refresh_for_paint(&mut self) {
+        // A paused screen: what the program writes now is not searched (the
+        // labels and the current match stay on what shows).
+        if self.frozen.lock().is_some() {
+            return;
+        }
         let dims = self.delegate.get_dimensions();
         if dims.cols == self.width && dims.viewport_rows == self.height {
             let seqno = self.delegate.get_current_seqno();
@@ -723,7 +735,10 @@ impl CopyRenderable {
             next
         });
         if next.is_none() {
-            self.label_matches_pending = false;
+            // The search found nothing to label: no pause.
+            if std::mem::take(&mut self.label_matches_pending) {
+                self.unfreeze();
+            }
             if let Some(index)=self.reflow_result_pos.take() {
                 if !self.results.is_empty() {self.activate_match_number(index.min(self.results.len()-1));}
             } else if let Some(forward)=self.directed_search.filter(|_|self.activate_search_results && self.result_pos.is_none()) {
@@ -776,6 +791,22 @@ impl CopyRenderable {
                 selection.origin.take();
                 selection.range.take();
             })));
+    }
+
+    /// The selection of match `n`, made on the paused screen, keeps the
+    /// text that showed there (the program may write over it).
+    fn keep_paused_text(&mut self, n: usize) {
+        let Some(result) = self.results.get(n).cloned() else { return };
+        let text = self.frozen.lock().as_ref().and_then(|frozen| {
+            frozen.text((result.start_x, result.start_y), (result.end_x, result.end_y), false)
+        });
+        let Some(text) = text else { return };
+        let start = SelectionCoordinate::x_y(result.start_x, result.start_y);
+        let end = SelectionCoordinate::x_y(result.end_x.saturating_sub(1), result.end_y);
+        let pane_id = self.delegate.pane_id();
+        self.window.notify(TermWindowNotif::Apply(Box::new(move |term_window| {
+            term_window.pane_state(pane_id).frozen_selection_text = Some((SelectionRange { start, end }, text));
+        })));
     }
 
     fn activate_match_number(&mut self, n: usize) {
@@ -1627,6 +1658,25 @@ impl CopyRenderable {
         self.window.invalidate();
     }
 
+    /// Pause the screen: while the labels show, the pane shows it as it is
+    /// now; the program keeps running.
+    fn freeze(&mut self) {
+        let mut frozen = self.frozen.lock();
+        if frozen.is_none() {
+            *frozen = Some(Arc::new(super::FrozenScreen::capture(&self.delegate, self.viewport)));
+        }
+    }
+
+    /// The labels went: show the pane as it is now.
+    fn unfreeze(&mut self) {
+        let Some(frozen) = self.frozen.lock().take() else { return };
+        let live = self.delegate.get_dimensions();
+        let top = self.viewport.unwrap_or(live.physical_top);
+        self.dirty_results.add_range(top..top + live.viewport_rows as StableRowIndex);
+        self.dirty_results.add_range(frozen.top..frozen.top + frozen.lines.len() as StableRowIndex);
+        self.window.invalidate();
+    }
+
     /// LabelMatches: a label on each search match of the screen (when the
     /// results of the screen are there).
     fn label_matches(&mut self) {
@@ -1635,7 +1685,8 @@ impl CopyRenderable {
         }
         self.label_matches_pending = false;
         let dims = self.delegate.get_dimensions();
-        let top = self.viewport.unwrap_or(dims.physical_top);
+        let paused_top = self.frozen.lock().as_ref().map(|f| f.top);
+        let top = paused_top.unwrap_or_else(|| self.viewport.unwrap_or(dims.physical_top));
         let bottom = top + dims.viewport_rows as isize;
         let mut shown: Vec<(StableRowIndex, usize)> = self.results.iter()
             .filter(|r| r.start_y >= top && r.start_y < bottom)
@@ -1648,6 +1699,9 @@ impl CopyRenderable {
             self.sneak_mark(y, x..x + 1, Some(label));
         }
         self.match_labels = !self.sneak_labels.is_empty();
+        if !self.match_labels {
+            self.unfreeze();
+        }
         self.window.invalidate();
     }
 
@@ -1752,12 +1806,15 @@ impl CopyRenderable {
                     self.sneak_clear();
                     if let Some(index) = found {
                         self.activate_match_number(index);
+                        self.keep_paused_text(index);
                         self.label_open = Some(c.is_ascii_uppercase() || mods == KeyModifiers::SHIFT);
                     }
+                    self.unfreeze();
                     return None;
                 }
             }
             self.sneak_clear();
+            self.unfreeze();
             return deferred;
         }
         match key {
@@ -2130,7 +2187,10 @@ impl Pane for CopyOverlay {
                     Paragraph { forward } => render.paragraph(*forward),
                     ReselectLast => render.reselect_last(),
                     // The results come later (the search runs in chunks).
-                    LabelMatches => render.label_matches_pending = true,
+                    LabelMatches => {
+                        render.label_matches_pending = true;
+                        render.freeze();
+                    }
                     GPrefix => render.pending_g = true,
                     ExitAtBottom => render.exit_at_bottom = true,
                     JumpAgain => render.jump_again(false),
@@ -2217,7 +2277,12 @@ impl Pane for CopyOverlay {
         lines: Range<StableRowIndex>,
         seqno: SequenceNo,
     ) -> RangeSet<StableRowIndex> {
-        let mut dirty = self.delegate.get_changed_since(lines.clone(), seqno);
+        // A paused screen changes only where the overlay draws.
+        let mut dirty = if self.frozen.lock().is_some() {
+            RangeSet::default()
+        } else {
+            self.delegate.get_changed_since(lines.clone(), seqno)
+        };
         dirty.add_set(&self.render.lock().dirty_results);
         dirty.intersection_with_range(lines)
     }
@@ -2251,15 +2316,21 @@ impl Pane for CopyOverlay {
             renderer: &'a mut CopyRenderable,
         }
 
-        self.delegate.with_lines_mut(
-            lines,
-            &mut OverlayLines {
-                with_lines,
-                dims,
-                search_row,
-                renderer: &mut *renderer,
-            },
-        );
+        let frozen = self.frozen.lock().clone();
+        let mut overlay = OverlayLines {
+            with_lines,
+            dims,
+            search_row,
+            renderer: &mut *renderer,
+        };
+        match frozen {
+            Some(frozen) => {
+                let (first, mut paused) = frozen.get_lines(&self.delegate, lines);
+                let mut refs: Vec<&mut Line> = paused.iter_mut().collect();
+                overlay.with_lines_mut(first, &mut refs);
+            }
+            None => self.delegate.with_lines_mut(lines, &mut overlay),
+        }
 
         impl<'a> WithPaneLines for OverlayLines<'a> {
             fn with_lines_mut(&mut self, first_row: StableRowIndex, lines: &mut [&mut Line]) {
@@ -2349,7 +2420,11 @@ impl Pane for CopyOverlay {
         renderer.refresh_for_paint();
         let dims = self.get_dimensions();
 
-        let (top, mut lines) = self.delegate.get_lines(lines);
+        let frozen = self.frozen.lock().clone();
+        let (top, mut lines) = match frozen {
+            Some(frozen) => frozen.get_lines(&self.delegate, lines),
+            None => self.delegate.get_lines(lines),
+        };
 
         let config = config::configuration();
         let colors = &config.resolved_palette;
@@ -2417,7 +2492,10 @@ impl Pane for CopyOverlay {
     }
 
     fn get_dimensions(&self) -> RenderableDimensions {
-        self.delegate.get_dimensions()
+        match self.frozen.lock().as_ref() {
+            Some(frozen) => frozen.dims,
+            None => self.delegate.get_dimensions(),
+        }
     }
 }
 

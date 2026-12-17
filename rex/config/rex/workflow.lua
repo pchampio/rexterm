@@ -1046,7 +1046,9 @@ function M.apply(config, wezterm, module_dir)
     local b=config.keys[i]
     if (b.key=='x' or b.key=='X') and (b.mods=='CTRL|SHIFT' or b.mods=='SHIFT|CTRL') then table.remove(config.keys,i) end
   end
-  table.insert(config.keys,{key='x',mods='CTRL|SHIFT',action=act.QuickSelectArgs{label='open url',hyperlinks=true,disable_paste=true,
+  -- Both look like prefix g (copy_mode_look), and the pane pauses while
+  -- the labels show: the program goes on, the screen waits.
+  table.insert(config.keys,{key='x',mods='CTRL|SHIFT',action=act.QuickSelectArgs{label='open url',hyperlinks=true,disable_paste=true,copy_mode_look=true,
     patterns={[=[https?://[^\s<>"'`()\[\]{}\\]*[^\s<>"'`()\[\]{}\\.,;:!?]]=]},
     action=callback(function(w,p)
       local url=(w:get_selection_text_for_pane(p) or ''):gsub('[.,;:!?]+$','')
@@ -1061,7 +1063,7 @@ function M.apply(config, wezterm, module_dir)
   end
   local picture=[=[\.(?i:png|jpe?g|gif|webp|bmp|tiff?|ico)]=]
   table.insert(config.keys,{key='i',mods='CTRL|SHIFT|ALT',action=act.ShowDebugOverlay})
-  table.insert(config.keys,{key='i',mods='CTRL|SHIFT',action=act.QuickSelectArgs{label='view image',hyperlinks=true,disable_paste=true,
+  table.insert(config.keys,{key='i',mods='CTRL|SHIFT',action=act.QuickSelectArgs{label='view image',hyperlinks=true,disable_paste=true,copy_mode_look=true,
     hyperlink_filter=picture..[=[(?::[0-9]+)*(?:[?#].*)?$]=],
     patterns={[=[[^\s:()\[\]{}<>"'`|]+]=]..picture..[=[\b]=]},
     action=callback(function(w,p)
