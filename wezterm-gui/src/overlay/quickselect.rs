@@ -1089,6 +1089,7 @@ impl QuickSelectRenderable {
             let window = self.window.clone();
             let pattern = self.pattern.clone();
             let hyperlinks = self.args.hyperlinks;
+            let filter = self.args.hyperlink_filter.clone();
             let scope = self.args.scope_lines;
             let viewport = self.viewport;
             promise::spawn::spawn(async move {
@@ -1101,7 +1102,11 @@ impl QuickSelectRenderable {
                 let mut results = pane.search(pattern, range.clone(), limit).await?;
                 let mut links = HashMap::new();
                 if hyperlinks {
-                    let found = hyperlink_matches(&pane, range);
+                    let mut found = hyperlink_matches(&pane, range);
+                    if !filter.is_empty() {
+                        let filter = regex::Regex::new(&filter)?;
+                        found.retain(|(_, uri)| filter.is_match(uri));
+                    }
                     // A URL that shows as the text of its link is one match.
                     results.retain(|r| !found.iter().any(|(l, _)| l.start_y <= r.end_y && r.start_y <= l.end_y
                         && (l.start_y, l.start_x) < (r.end_y, r.end_x) && (r.start_y, r.start_x) < (l.end_y, l.end_x)));

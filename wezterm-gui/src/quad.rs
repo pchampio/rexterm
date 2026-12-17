@@ -112,6 +112,23 @@ pub enum QuadImpl<'a> {
     Boxed(&'a mut BoxedQuad),
 }
 
+impl<'a> QuadImpl<'a> {
+    /// Texture coordinates per corner (top left, top right, bottom left,
+    /// bottom right), for a rotated texture. A boxed quad keeps only an
+    /// axis-aligned rectangle (its top left and bottom right corners).
+    pub fn set_texture_corners(&mut self, corners: [[f32; 2]; 4]) {
+        match self {
+            Self::Vert(q) => {
+                q.vert[V_TOP_LEFT].tex = corners[0];
+                q.vert[V_TOP_RIGHT].tex = corners[1];
+                q.vert[V_BOT_LEFT].tex = corners[2];
+                q.vert[V_BOT_RIGHT].tex = corners[3];
+            }
+            Self::Boxed(q) => q.set_texture_discrete(corners[0][0], corners[3][0], corners[0][1], corners[3][1]),
+        }
+    }
+}
+
 impl<'a> QuadTrait for QuadImpl<'a> {
     fn set_texture_discrete(&mut self, x1: f32, x2: f32, y1: f32, y2: f32) {
         match self {

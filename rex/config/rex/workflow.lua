@@ -261,9 +261,14 @@ function M.apply(config, wezterm, module_dir)
       end
     end)
   end)
+  -- Paths (and path:line:col) of the screen: a path has no brackets or
+  -- quotes and does not end with . , ; ! ? (LLM output writes "(path)" and
+  -- "path."). Labels on the matches of the screen: the first key, a label,
+  -- opens its path as o does (O with Shift); other keys do what they do.
   local path_select=act.Multiple{
-    act.Search{Regex=[[(?:[~./]|[A-Za-z0-9_-]+/)[^\s:]+(?::[0-9]+(?::[0-9]+)?)?|[A-Za-z0-9_.-]+:[0-9]+(?::[0-9]+)?]]},
+    act.Search{Regex=[=[(?:[~./]|[A-Za-z0-9_-]+/)[^\s:()\[\]{}<>"'`]*[^\s:()\[\]{}<>"'`.,;!?](?::[0-9]+(?::[0-9]+)?)?|[A-Za-z0-9_.-]+:[0-9]+(?::[0-9]+)?]=]},
     act.CopyMode('AcceptPattern'),
+    act.CopyMode('LabelMatches'),
   }
 
   local function shell_layout(command,dir,label,remote,size)
@@ -1028,6 +1033,23 @@ function M.apply(config, wezterm, module_dir)
     action=callback(function(w,p)
       local url=(w:get_selection_text_for_pane(p) or ''):gsub('[.,;:!?]+$','')
       if url~='' and not forward_url(w,p,url) then wezterm.open_with(url) end
+    end)}})
+  -- Ctrl-Shift-i: the same labels on the pictures of the screen (paths and
+  -- hyperlinks to them, as Codex's "Viewed image"); a label opens the image
+  -- viewer. The debug overlay moves to Ctrl-Shift-Alt-i.
+  for i=#config.keys,1,-1 do
+    local b=config.keys[i]
+    if (b.key=='i' or b.key=='I') and (b.mods=='CTRL|SHIFT' or b.mods=='SHIFT|CTRL') then table.remove(config.keys,i) end
+  end
+  local picture=[=[\.(?i:png|jpe?g|gif|webp|bmp|tiff?|ico)]=]
+  table.insert(config.keys,{key='i',mods='CTRL|SHIFT|ALT',action=act.ShowDebugOverlay})
+  table.insert(config.keys,{key='i',mods='CTRL|SHIFT',action=act.QuickSelectArgs{label='view image',hyperlinks=true,disable_paste=true,
+    hyperlink_filter=picture..[=[(?::[0-9]+)*(?:[?#].*)?$]=],
+    patterns={[=[[^\s:()\[\]{}<>"'`|]+]=]..picture..[=[\b]=]},
+    action=callback(function(w,p)
+      local text=(w:get_selection_text_for_pane(p) or ''):match('^%s*(.-)%s*$')
+      if text=='' then return end
+      if not preview_target(w,p,text) then status.message(wezterm,w,'Cannot view '..text) end
     end)}})
 end
 return M

@@ -13,7 +13,6 @@ use crate::quad::{QuadTrait, TripleLayerQuadAllocator, TripleLayerQuadAllocatorT
 use crate::termwindow::tmux_windows::text_line;
 use crate::termwindow::TermWindowNotif;
 use crate::TermWindow;
-use ::window::bitmaps::{TextureCoord, TextureRect, TextureSize};
 use ::window::color::LinearRgba;
 use ::window::{
     CursorIcon, KeyCode, Modifiers, MouseEvent, MouseEventKind as WMEK, MousePress,
@@ -31,8 +30,12 @@ const MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_SIDE: u32 = 4096;
 /// The longest side of the quick first texture of a large picture.
 const PREVIEW_SIDE: u32 = 1024;
-/// Zoom factor of one wheel notch, and of + and -.
+/// Zoom factor of + and -.
 const WHEEL_STEP: f64 = 1.25;
+/// Zoom factor of one wheel notch (finer than the keys: about 6 %).
+const WHEEL_NOTCH: f64 = 1.057;
+/// How long "Copied" stays in the status line.
+const COPIED_FOR: Duration = Duration::from_secs(1);
 /// Time constant of the zoom animation: short, so it follows the wheel.
 const ZOOM_TAU: f64 = 0.045;
 
@@ -196,8 +199,11 @@ fn levels(mut rgba: image::RgbaImage) -> Vec<(u32, Arc<ImageData>)> {
 /// Zoom and position of the picture in the image area (pixels).
 #[derive(Clone, Debug)]
 pub(crate) struct View {
-    /// Picture size (the original's pixels).
+    /// Picture size (the original's pixels), as displayed: width and height
+    /// swap when it is turned a quarter.
     img: (f64, f64),
+    /// Quarter turns clockwise (0 to 3).
+    rot: u8,
     /// The image area of the window, in pixels.
     area: (f64, f64),
     /// Displayed pixels per picture pixel, now and at the end of the animation.
@@ -217,6 +223,7 @@ impl View {
     pub(crate) fn new(img: (f64, f64), area: (f64, f64)) -> Self {
         let mut view = Self {
             img,
+            rot: 0,
             area,
             zoom: 1.,
             target: 1.,
@@ -257,6 +264,37 @@ impl View {
             self.zoom = self.target;
             self.pos = (area.0 / 2. - point.0 * self.zoom, area.1 / 2. - point.1 * self.zoom);
             self.clamp();
+        }
+    }
+
+    /// Turn the picture a quarter clockwise (or counterclockwise), keeping
+    /// the picture pixel at the center of the area there.
+    fn rotate(&mut self, clockwise: bool) {
+        let center = (self.area.0 / 2., self.area.1 / 2.);
+        let (x, y) = self.image_point(center);
+        let (w, h) = self.img;
+        let turned = if clockwise { (h - y, x) } else { (y, w - x) };
+        self.rot = (self.rot + if clockwise { 1 } else { 3 }) % 4;
+        self.img = (h, w);
+        if self.fitted {
+            self.fit();
+        } else {
+            let (min, max) = self.limits();
+            self.zoom = self.target.clamp(min, max);
+            self.target = self.zoom;
+            self.pos = (center.0 - turned.0 * self.zoom, center.1 - turned.1 * self.zoom);
+            self.clamp();
+        }
+    }
+
+    /// The texture coordinate (0 to 1 in the unturned picture) of a point
+    /// of the displayed picture (0 to 1).
+    fn source(&self, (a, b): (f32, f32)) -> (f32, f32) {
+        match self.rot {
+            1 => (b, 1. - a),
+            2 => (1. - a, 1. - b),
+            3 => (1. - b, a),
+            _ => (a, b),
         }
     }
 
@@ -321,6 +359,8 @@ impl View {
 
 pub struct ImageViewer {
     id: usize,
+    /// The tab that it belongs to (image_viewer_tab_key).
+    key: String,
     loaded: Option<Arc<Loaded>>,
     error: Option<String>,
     view: Option<View>,
@@ -328,18 +368,108 @@ pub struct ImageViewer {
     last_press: Option<(Instant, (f64, f64))>,
     last_frame: Instant,
     message: Option<String>,
+    /// When the message goes away (None: it stays).
+    message_until: Option<Instant>,
     saved: bool,
+}
+
+/// Viewers kept for tabs that are not shown (the oldest goes first).
+const MAX_VIEWERS: usize = 8;
+
+/// The keys that the viewer takes (others go to the key bindings: the
+/// prefix, a menu or a popup opens over the viewer).
+pub fn claims(key: &KeyCode, mods: Modifiers) -> bool {
+    let mods = plain_mods(mods);
+    let plain = mods.is_empty() || mods == Modifiers::SHIFT;
+    match key {
+        KeyCode::Char('c' | 'd' | 's') if mods == Modifiers::CTRL => true,
+        KeyCode::Char('\u{1b}' | '\r' | 'q' | 'c' | '+' | '=' | '-' | '_' | '0' | 'f' | 'w' | 'r' | 'R' | '1' | 'h' | 'j' | 'k' | 'l')
+        | KeyCode::LeftArrow
+        | KeyCode::RightArrow
+        | KeyCode::UpArrow
+        | KeyCode::DownArrow => plain,
+        _ => false,
+    }
+}
+
+fn plain_mods(mods: Modifiers) -> Modifiers {
+    mods - (Modifiers::LEFT_ALT | Modifiers::RIGHT_ALT | Modifiers::LEFT_CTRL | Modifiers::RIGHT_CTRL | Modifiers::LEFT_SHIFT | Modifiers::RIGHT_SHIFT)
 }
 
 static NEXT_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
 
-const HINTS: &str = "wheel zoom   drag move   0 fit   1 100%   c copy   Ctrl+S save   Esc close";
+const HINTS: &str = "wheel zoom  drag move  w fit  1 100%  r/R rotate  c copy  Ctrl+S save  Esc close";
 
 impl TermWindow {
+    /// The tab of the viewer: a Rex tab by its session and server window
+    /// (the same after a switch to another session and back), another tab
+    /// by its id.
+    fn image_viewer_tab_key(&self) -> Option<String> {
+        let tab = mux::Mux::get().get_active_tab_for_window(self.mux_window_id)?;
+        for pos in tab.iter_panes_ignoring_zoom() {
+            if let Some(rex) = pos.pane.downcast_ref::<mux::rex::RexPane>() {
+                let c = rex.context();
+                if let (Some(session), Some(window)) = (c["session_id"].as_str(), c["window_id"].as_str()) {
+                    if !session.is_empty() && !window.is_empty() {
+                        return Some(format!("rex:{}:{session}:{window}", c["domain_id"]));
+                    }
+                }
+            }
+        }
+        Some(format!("tab:{}", tab.tab_id()))
+    }
+
+    /// The viewer of the active tab, shown under the tab's popups.
+    pub fn image_viewer_index(&self) -> Option<usize> {
+        if self.image_viewers.is_empty() {
+            return None;
+        }
+        let key = self.image_viewer_tab_key()?;
+        self.image_viewers.iter().position(|v| v.key == key)
+    }
+
+    /// The shown viewer takes the keys when nothing is over it: no popup
+    /// pane, menu, palette or windows overview.
+    pub fn image_viewer_input(&self) -> Option<usize> {
+        let i = self.image_viewer_index()?;
+        (self.get_modal().is_none() && self.window_overview.is_none() && self.get_floating_panes_to_render().is_empty())
+            .then_some(i)
+    }
+
+    fn image_viewer_by_id(&mut self, id: usize) -> Option<&mut ImageViewer> {
+        self.image_viewers.iter_mut().find(|v| v.id == id)
+    }
+
+    /// Whether a window pixel is on a popup pane (or its frame).
+    fn on_floating_pane(&self, x: f32, y: f32) -> bool {
+        let cw = self.render_metrics.cell_size.width as f32;
+        let ch = self.render_metrics.cell_size.height as f32;
+        let (pad_left, pad_top) = self.padding_left_top();
+        let border = self.get_os_border();
+        let tab_height = if self.show_tab_bar && !self.config.tab_bar_at_bottom { self.tab_bar_pixel_height().unwrap_or(0.) } else { 0. };
+        let x0 = pad_left + border.left.get() as f32;
+        let y0 = pad_top + border.top.get() as f32 + tab_height;
+        self.get_floating_panes_to_render().iter().any(|pos| {
+            let left = x0 + (pos.left as f32 - 1.) * cw;
+            let top = y0 + (pos.top as f32 - 1.) * ch;
+            let right = x0 + (pos.left + pos.width) as f32 * cw + cw;
+            let bottom = y0 + (pos.top + pos.height) as f32 * ch + ch;
+            x >= left && x < right && y >= top && y < bottom
+        })
+    }
+
     pub fn open_image_viewer(&mut self, source: Source) {
+        let Some(key) = self.image_viewer_tab_key() else {
+            return;
+        };
         let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.image_viewer = Some(ImageViewer {
+        self.image_viewers.retain(|v| v.key != key);
+        if self.image_viewers.len() >= MAX_VIEWERS {
+            self.image_viewers.remove(0);
+        }
+        self.image_viewers.push(ImageViewer {
             id,
+            key,
             loaded: None,
             error: None,
             view: None,
@@ -347,13 +477,14 @@ impl TermWindow {
             last_press: None,
             last_frame: Instant::now(),
             message: None,
+            message_until: None,
             saved: false,
         });
         if let Some(window) = self.window.clone() {
             std::thread::spawn(move || {
                 let deliver = |result: Result<Arc<Loaded>, String>| {
                     window.notify(TermWindowNotif::Apply(Box::new(move |tw| {
-                        if let Some(viewer) = tw.image_viewer.as_mut().filter(|v| v.id == id) {
+                        if let Some(viewer) = tw.image_viewer_by_id(id) {
                             match result {
                                 Ok(loaded) => viewer.loaded = Some(loaded),
                                 Err(error) => viewer.error = Some(error),
@@ -375,7 +506,9 @@ impl TermWindow {
     }
 
     pub fn close_image_viewer(&mut self) {
-        self.image_viewer = None;
+        if let Some(i) = self.image_viewer_index() {
+            self.image_viewers.remove(i);
+        }
         if let Some(w) = self.window.as_ref() {
             w.set_cursor(Some(CursorIcon::Default));
             w.invalidate();
@@ -384,32 +517,50 @@ impl TermWindow {
 
     /// Lua's view of the viewer (tests): nil when closed.
     pub fn image_viewer_state(&self) -> Option<serde_json::Value> {
-        let v = self.image_viewer.as_ref()?;
+        let v = &self.image_viewers[self.image_viewer_index()?];
         Some(serde_json::json!({
+            "input": self.image_viewer_input().is_some(),
             "name": v.loaded.as_ref().map(|l| l.name.clone()),
             "loaded": v.loaded.is_some(),
             "error": v.error,
             "zoom": v.view.as_ref().map(|view| view.zoom),
             "target": v.view.as_ref().map(|view| view.target),
             "fitted": v.view.as_ref().map(|view| view.fitted),
+            "rotation": v.view.as_ref().map(|view| view.rot as u32 * 90),
             "message": v.message,
         }))
     }
 
-    /// The image area: the whole window above the status line.
-    fn image_viewer_area(&self) -> (f64, f64, f32) {
+    /// The viewer covers the tab area (not the tab bar). Returns the top of
+    /// that area, the size of the picture area, and the height of the
+    /// status line under it.
+    fn image_viewer_area(&self) -> (f32, f64, f64, f32) {
         let bar = (self.render_metrics.cell_size.height as f32 * 2.2).round();
+        let border = self.get_os_border();
+        let tab_bar = if self.show_tab_bar { self.tab_bar_pixel_height().unwrap_or(0.) } else { 0. };
+        let height = self.dimensions.pixel_height as f32;
+        let (top, bottom) = if self.config.tab_bar_at_bottom {
+            (border.top.get() as f32, height - border.bottom.get() as f32 - tab_bar)
+        } else {
+            (border.top.get() as f32 + tab_bar, height - border.bottom.get() as f32)
+        };
         let w = self.dimensions.pixel_width as f64;
-        let h = (self.dimensions.pixel_height as f32 - bar).max(1.) as f64;
-        (w, h, bar)
+        let h = (bottom - top - bar).max(1.) as f64;
+        (top, w, h, bar)
     }
 
+    /// A key for the viewer of the active tab, if it takes the keys: false
+    /// for a key that it does not use.
     pub fn image_viewer_key(&mut self, key: &KeyCode, mods: Modifiers) -> bool {
-        let (aw, ah, _) = self.image_viewer_area();
-        let Some(viewer) = self.image_viewer.as_mut() else {
+        if !claims(key, mods) {
+            return false;
+        }
+        let (_, aw, ah, _) = self.image_viewer_area();
+        let Some(i) = self.image_viewer_input() else {
             return false;
         };
-        let mods = mods - (Modifiers::LEFT_ALT | Modifiers::RIGHT_ALT | Modifiers::LEFT_CTRL | Modifiers::RIGHT_CTRL | Modifiers::LEFT_SHIFT | Modifiers::RIGHT_SHIFT);
+        let viewer = &mut self.image_viewers[i];
+        let mods = plain_mods(mods);
         let plain = mods.is_empty() || mods == Modifiers::SHIFT;
         match key {
             KeyCode::Char('\u{1b}') | KeyCode::Char('q') | KeyCode::Char('\r') if plain => {
@@ -423,15 +574,18 @@ impl TermWindow {
             KeyCode::Char('c') if mods.is_empty() => {
                 if let (Some(loaded), Some(window)) = (viewer.loaded.clone(), self.window.clone()) {
                     viewer.message = Some("Copying…".into());
+                    viewer.message_until = None;
                     let id = viewer.id;
                     std::thread::spawn(move || {
                         let message = match copy_to_clipboard(&loaded.original) {
-                            Ok(tool) => format!("Copied to the clipboard ({tool})"),
-                            Err(e) => format!("Copy failed: {e:#}"),
+                            Ok(tool) => (format!("Copied to the clipboard ({tool})"), true),
+                            Err(e) => (format!("Copy failed: {e:#}"), false),
                         };
                         window.notify(TermWindowNotif::Apply(Box::new(move |tw| {
-                            if let Some(viewer) = tw.image_viewer.as_mut().filter(|v| v.id == id) {
+                            if let Some(viewer) = tw.image_viewer_by_id(id) {
+                                let (message, copied) = message;
                                 viewer.message = Some(message);
+                                viewer.message_until = copied.then(|| Instant::now() + COPIED_FOR);
                                 if let Some(w) = tw.window.as_ref() {
                                     w.invalidate();
                                 }
@@ -447,6 +601,7 @@ impl TermWindow {
                             viewer.saved = true;
                             let path = path.to_string_lossy().into_owned();
                             viewer.message = Some(format!("Saved {path}"));
+                            viewer.message_until = None;
                             {
                                 let mut saved = SAVED.lock().unwrap();
                                 saved.retain(|(w, _)| *w != self.mux_window_id);
@@ -454,7 +609,10 @@ impl TermWindow {
                             }
                             self.emit_window_event("image-preview-saved", None);
                         }
-                        Err(e) => viewer.message = Some(format!("Save failed: {e:#}")),
+                        Err(e) => {
+                            viewer.message = Some(format!("Save failed: {e:#}"));
+                            viewer.message_until = None;
+                        }
                     }
                 }
             }
@@ -467,7 +625,9 @@ impl TermWindow {
                 match key {
                     KeyCode::Char('+' | '=') => view.zoom_at(center, WHEEL_STEP),
                     KeyCode::Char('-' | '_') => view.zoom_at(center, 1. / WHEEL_STEP),
-                    KeyCode::Char('0' | 'f') => view.zoom_to(center, view.fit_zoom()),
+                    KeyCode::Char('0' | 'f' | 'w') => view.zoom_to(center, view.fit_zoom()),
+                    KeyCode::Char('r') => view.rotate(true),
+                    KeyCode::Char('R') => view.rotate(false),
                     KeyCode::Char('1') => view.zoom_to(center, 1.),
                     KeyCode::LeftArrow | KeyCode::Char('h') => view.pan(aw / 10., 0.),
                     KeyCode::RightArrow | KeyCode::Char('l') => view.pan(-aw / 10., 0.),
@@ -483,12 +643,23 @@ impl TermWindow {
         true
     }
 
-    /// All the mouse events go to the viewer while it is open.
+    /// The mouse events on the shown viewer, except on a popup pane over it
+    /// (or when a menu or the overview is open). The tab bar keeps its own.
     pub fn image_viewer_mouse(&mut self, event: &MouseEvent, context: &dyn WindowOps) -> bool {
-        let Some(viewer) = self.image_viewer.as_mut() else {
+        let Some(i) = self.image_viewer_index() else {
             return false;
         };
-        let p = (event.coords.x as f64, event.coords.y as f64);
+        if self.get_modal().is_some() || self.window_overview.is_some() {
+            return false;
+        }
+        let (top, _, ah, bar) = self.image_viewer_area();
+        let (x, y) = (event.coords.x as f32, event.coords.y as f32);
+        let dragging = self.image_viewers[i].drag.is_some();
+        if !dragging && (y < top || y >= top + ah as f32 + bar || self.on_floating_pane(x, y)) {
+            return false;
+        }
+        let viewer = &mut self.image_viewers[i];
+        let p = (x as f64, (y - top) as f64);
         let Some(view) = viewer.view.as_mut() else {
             context.set_cursor(Some(CursorIcon::Default));
             return true;
@@ -496,7 +667,7 @@ impl TermWindow {
         let mut changed = false;
         match event.kind {
             WMEK::VertWheel(n) => {
-                view.zoom_at(p, WHEEL_STEP.powf(wheel_notches(n)));
+                view.zoom_at(p, WHEEL_NOTCH.powf(wheel_notches(n)));
                 changed = true;
             }
             WMEK::HorzWheel(n) => {
@@ -538,12 +709,24 @@ impl TermWindow {
         true
     }
 
+    /// The viewer of the active tab, under its popups (the lowest popup
+    /// layer: paint_pass moves the popup panes one layer up).
     pub fn paint_image_viewer(&mut self) -> anyhow::Result<()> {
-        let (aw, ah, bar) = self.image_viewer_area();
-        let now = Instant::now();
-        let Some(viewer) = self.image_viewer.as_mut() else {
+        let Some(i) = self.image_viewer_index() else {
             return Ok(());
         };
+        let (top, aw, ah, bar) = self.image_viewer_area();
+        let now = Instant::now();
+        let viewer = &mut self.image_viewers[i];
+        match viewer.message_until {
+            Some(until) if now >= until => {
+                viewer.message = None;
+                viewer.message_until = None;
+            }
+            Some(until) => self.update_next_frame_time(Some(until)),
+            None => {}
+        }
+        let viewer = &mut self.image_viewers[i];
         let dt = now.duration_since(viewer.last_frame).as_secs_f64().min(0.05);
         viewer.last_frame = now;
         if let Some(loaded) = &viewer.loaded {
@@ -562,7 +745,7 @@ impl TermWindow {
             self.update_next_frame_time(Some(now + Duration::from_millis(4)));
         }
 
-        let layer = self.render_state.as_ref().unwrap().layer_for_zindex(6)?;
+        let layer = self.render_state.as_ref().unwrap().layer_for_zindex_and_sublayer(2, 0)?;
         let mut layers = layer.quad_allocator();
         let palette = self.palette().clone();
         let bg = palette.resolve_bg(ColorAttribute::Default).to_linear();
@@ -570,12 +753,13 @@ impl TermWindow {
         let mix = |a: LinearRgba, b: LinearRgba, t: f32| {
             LinearRgba::with_components(a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t, a.2 + (b.2 - a.2) * t, 1.)
         };
-        let (w, h) = (self.dimensions.pixel_width as f32, self.dimensions.pixel_height as f32);
-        self.filled_rectangle(&mut layers, 0, RectF::new((0., 0.).into(), (w, h).into()), mix(bg, fg, 0.06))?;
+        let w = aw as f32;
+        let h = top + ah as f32 + bar;
+        self.filled_rectangle(&mut layers, 0, RectF::new((0., top).into(), (w, h - top).into()), mix(bg, fg, 0.06))?;
         self.filled_rectangle(&mut layers, 0, RectF::new((0., h - bar).into(), (w, bar).into()), mix(bg, fg, 0.12))?;
 
         if let (Some(loaded), Some(view)) = (&loaded, &view) {
-            self.paint_image_quad(loaded, view, &mut layers)?;
+            self.paint_image_quad(loaded, view, top, &mut layers)?;
         }
 
         let metrics = self.render_metrics;
@@ -584,10 +768,16 @@ impl TermWindow {
         let cols = ((w / cw) as usize).saturating_sub(2).max(1);
         let text = match (&loaded, &view, &error) {
             (Some(l), Some(v), _) => {
-                let info = format!("{} × {}   {:.0} %   {}", l.width, l.height, v.zoom * 100., l.name);
+                let turn = match v.rot {
+                    1 => "   ↻ 90°",
+                    2 => "   ↻ 180°",
+                    3 => "   ↺ 90°",
+                    _ => "",
+                };
+                let info = format!("{} × {}   {:.0} %{turn}   {}", l.width, l.height, v.zoom * 100., l.name);
                 match &message {
                     Some(m) => format!("{info}   {m}"),
-                    None => format!("{info}      {HINTS}"),
+                    None => format!("{info}    {HINTS}"),
                 }
             }
             (_, _, Some(e)) => format!("Cannot preview: {e}      Esc close"),
@@ -602,7 +792,7 @@ impl TermWindow {
     }
 
     /// One quad: the visible part of the picture, at fractional pixels.
-    fn paint_image_quad(&self, loaded: &Loaded, view: &View, layers: &mut TripleLayerQuadAllocator) -> anyhow::Result<()> {
+    fn paint_image_quad(&self, loaded: &Loaded, view: &View, top: f32, layers: &mut TripleLayerQuadAllocator) -> anyhow::Result<()> {
         let (x, y) = (view.pos.0 as f32, view.pos.1 as f32);
         let (w, h) = ((view.img.0 * view.zoom) as f32, (view.img.1 * view.zoom) as f32);
         let (x0, y0) = (x.max(0.), y.max(0.));
@@ -610,24 +800,26 @@ impl TermWindow {
         if x1 <= x0 || y1 <= y0 {
             return Ok(());
         }
-        let data = loaded.level(w as f64);
+        // The texture is the unturned picture: choose it by its displayed width.
+        let data = loaded.level(if view.rot % 2 == 1 { h } else { w } as f64);
         let gl_state = self.render_state.as_ref().unwrap();
         let (sprite, _, _) = gl_state.glyph_cache.borrow_mut().cached_image(data, Some(2), self.allow_images)?;
         let (tw, th) = (sprite.texture.width() as f32, sprite.texture.height() as f32);
         let (sw, sh) = (sprite.coords.size.width as f32, sprite.coords.size.height as f32);
-        let (u0, u1) = ((x0 - x) / w, (x1 - x) / w);
-        let (v0, v1) = ((y0 - y) / h, (y1 - y) / h);
-        let origin = TextureCoord::new(
-            (sprite.coords.origin.x as f32 + u0 * sw) / tw,
-            (sprite.coords.origin.y as f32 + v0 * sh) / th,
-        );
-        let size = TextureSize::new((u1 - u0) * sw / tw, (v1 - v0) * sh / th);
+        let (a0, a1) = ((x0 - x) / w, (x1 - x) / w);
+        let (b0, b1) = ((y0 - y) / h, (y1 - y) / h);
+        let (ox, oy) = (sprite.coords.origin.x as f32, sprite.coords.origin.y as f32);
+        let corner = |a: f32, b: f32| {
+            let (u, v) = view.source((a, b));
+            [(ox + u * sw) / tw, (oy + v * sh) / th]
+        };
+        let corners = [corner(a0, b0), corner(a1, b0), corner(a0, b1), corner(a1, b1)];
         let (hw, hh) = (self.dimensions.pixel_width as f32 / 2., self.dimensions.pixel_height as f32 / 2.);
         let mut quad = layers.allocate(1)?;
-        quad.set_position(x0 - hw, y0 - hh, x1 - hw, y1 - hh);
+        quad.set_position(x0 - hw, y0 + top - hh, x1 - hw, y1 + top - hh);
         quad.set_hsv(None);
         quad.set_fg_color(LinearRgba(1., 1., 1., 1.));
-        quad.set_texture(TextureRect::new(origin, size));
+        quad.set_texture_corners(corners);
         quad.set_has_color(true);
         Ok(())
     }
@@ -668,6 +860,32 @@ mod tests {
         assert!(close(v.target, 0.4));
         v.zoom_at(p, 1e6);
         assert!(close(v.target, 32.));
+    }
+
+    #[test]
+    fn view_rotates_around_the_center() {
+        let mut v = View::new((200., 100.), (400., 400.));
+        assert!(close(v.zoom, 2.));
+        v.rotate(true);
+        // 100 x 200 displayed, fitted again: 2 x, centered.
+        assert!(v.img == (100., 200.) && close(v.zoom, 2.) && close(v.pos.0, 100.) && close(v.pos.1, 0.));
+        // The displayed top left corner is the picture's bottom left.
+        assert!(v.source((0., 0.)) == (0., 1.) && v.source((1., 0.)) == (0., 0.));
+        v.rotate(false);
+        assert!(v.rot == 0 && v.img == (200., 100.) && v.source((0.25, 0.5)) == (0.25, 0.5));
+        // Zoomed in: the picture pixel at the center stays at the center.
+        v.zoom_to((200., 200.), 8.);
+        for _ in 0..200 {
+            v.step(0.007);
+        }
+        let before = v.image_point((200., 200.));
+        v.rotate(true);
+        let after = v.image_point((200., 200.));
+        assert!(close(after.0, 100. - before.1) && close(after.1, before.0), "{before:?} {after:?}");
+        v.rotate(false);
+        v.rotate(false);
+        v.rotate(false);
+        assert_eq!(v.rot, 2);
     }
 
     #[test]

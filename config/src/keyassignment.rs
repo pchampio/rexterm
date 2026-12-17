@@ -468,6 +468,10 @@ pub struct QuickSelectArguments {
     /// Choosing one opens its URL (as a click on it does) instead of `action`.
     #[dynamic(default)]
     pub hyperlinks: bool,
+    /// With `hyperlinks`: only the links whose URL matches this regex
+    /// (empty: all of them).
+    #[dynamic(default)]
+    pub hyperlink_filter: String,
 }
 
 #[derive(Debug, Clone, PartialEq, FromDynamic, ToDynamic)]
@@ -872,6 +876,11 @@ pub enum CopyModeAssignment {
     Paragraph { forward: bool },
     /// vim gv: select again the last visual selection of this pane.
     ReselectLast,
+    /// Labels (as quick select) on the search matches of the screen, when
+    /// the search has them: if the next key is a label, its match is
+    /// selected and copy mode's o does its work (O for a Shift label).
+    /// Any other key takes the labels away and does what it does.
+    LabelMatches,
     /// vim g: the next key says what: g (the top), v (gv), e and E (ge, gE).
     GPrefix,
     /// Close copy mode when a later ScrollByLine brings the view back to the

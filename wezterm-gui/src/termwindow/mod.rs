@@ -466,7 +466,9 @@ pub struct TermWindow {
     pub strip_hover: Option<tmux_windows::StripHover>,
     /// The agent shells of a tab (agent_panel.rs).
     pub agent_panel: Option<agent_panel::AgentPanel>,
-    pub image_viewer: Option<image_viewer::ImageViewer>,
+    /// Picture viewers (image_viewer.rs), one per tab at most: the active
+    /// tab's is shown under its popups.
+    pub image_viewers: Vec<image_viewer::ImageViewer>,
     /// The zoom animation: the zoomed pane grows from its place in the
     /// layout (in cells) to the whole tab.
     pub zoom_animation: Option<(mux::pane::PaneId, (usize, usize, usize, usize), std::time::Instant)>,
@@ -817,7 +819,7 @@ impl TermWindow {
             popup_drag: None,
             strip_hover: None,
             agent_panel: None,
-            image_viewer: None,
+            image_viewers: Vec::new(),
             zoom_animation: None,
             last_layout: None,
             unzoom_animation: None,
@@ -3954,6 +3956,14 @@ impl TermWindow {
             return 0;
         }
         self.effective_right_padding(&self.config)
+    }
+
+    /// What a key does in copy mode (copy_mode key table), as o or O.
+    pub fn copy_mode_assignment(&self, key: char, shift: bool) -> Option<KeyAssignment> {
+        let mods = if shift { Modifiers::SHIFT } else { Modifiers::NONE };
+        self.input_map
+            .lookup_key(&::window::KeyCode::Char(key), mods, Some("copy_mode"))
+            .map(|entry| entry.action)
     }
 
     fn get_floating_panes_to_render(&self) -> Vec<PositionedPane> {

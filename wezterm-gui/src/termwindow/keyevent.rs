@@ -477,7 +477,16 @@ impl super::TermWindow {
     pub fn raw_key_event_impl(&mut self, key: RawKeyEvent, context: &dyn WindowOps) {
         // Modal UIs need the cooked key first. A raw global binding must not
         // consume Ctrl-j/k before the menu/palette can navigate its choices.
-        if self.image_viewer.is_some() || self.window_overview.is_some() || self.get_modal().is_some() {
+        if self.window_overview.is_some() || self.get_modal().is_some() {
+            return;
+        }
+        // The image viewer's own keys, unless the prefix (a one-shot key
+        // table) or the leader is active: they go to the bindings.
+        if self.image_viewer_input().is_some()
+            && super::image_viewer::claims(&key.key, key.modifiers)
+            && !self.leader_is_active()
+            && !self.key_table_state.top_is_one_shot()
+        {
             return;
         }
         // The leader key is a kind of modal modifier key.
@@ -652,11 +661,16 @@ impl super::TermWindow {
     }
 
     pub fn key_event_impl(&mut self, window_key: KeyEvent, context: &dyn WindowOps) {
-        // The image viewer covers the window and takes every key.
-        if self.image_viewer.is_some() {
-            if window_key.key_is_down {
-                self.image_viewer_key(&window_key.key, window_key.modifiers);
-            }
+        // The image viewer of the tab takes its keys when nothing is over it
+        // (a popup, a menu, the prefix); the other keys go to the bindings,
+        // and never to the terminal under it.
+        if window_key.key_is_down
+            && super::image_viewer::claims(&window_key.key, window_key.modifiers)
+            && self.image_viewer_input().is_some()
+            && !self.leader_is_active()
+            && !self.key_table_state.top_is_one_shot()
+            && self.image_viewer_key(&window_key.key, window_key.modifiers)
+        {
             return;
         }
         // The agent panel takes its keys (j/k/l/h/x/H/L, Escape); other
@@ -724,6 +738,17 @@ impl super::TermWindow {
         }
 
         let key = self.win_key_code_to_termwiz_key_code(&window_key.key);
+
+        if self.image_viewer_input().is_some() {
+            if window_key.key_is_down && matches!(&key, Key::Code(k) if !k.is_modifier()) {
+                if leader_active {
+                    self.leader_done();
+                    return;
+                }
+                self.key_table_state.did_process_key();
+            }
+            return;
+        }
 
         match key {
             Key::Code(key) => {

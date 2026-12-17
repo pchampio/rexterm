@@ -139,6 +139,9 @@ impl CopyOverlay {
 /// The labels of a two-character jump, in the order of vim-sneak with t
 /// mapped to Sneak_s and sneak#s_next (t first: t again goes to the next match).
 const SNEAK_LABELS: &str = "t;sfunq/SFGHLTUNRMQZ?0";
+/// The labels of LabelMatches: not o, n, N, q, y, c, v, j, k, h, l (the
+/// keys that you use after a search), in quick select's order.
+const MATCH_LABELS: &str = "asdfgwertzxuipmb";
 
 #[derive(Clone, Debug)]
 struct PendingJump {
@@ -216,6 +219,12 @@ struct CopyRenderable {
     sneak_rest: Vec<(StableRowIndex, usize, usize)>,
     /// The assignment of the key that ends label mode, done after it.
     sneak_deferred: Option<KeyAssignment>,
+    /// LabelMatches waits for the search results of the screen.
+    label_matches_pending: bool,
+    /// The labels are on search matches: a label opens its match.
+    match_labels: bool,
+    /// A label was chosen: do o (false) or O (true) on its match.
+    label_open: Option<bool>,
 }
 
 struct Searching {
@@ -313,6 +322,9 @@ impl CopyOverlay {
             sneak_labels: vec![],
             sneak_rest: vec![],
             sneak_deferred: None,
+            label_matches_pending: false,
+            match_labels: false,
+            label_open: None,
         };
 
         let search_row = render.compute_search_row();
@@ -679,6 +691,8 @@ impl CopyRenderable {
         }
         let is_first = self.results.is_empty();
         self.incrementally_recompute_results(results);
+        // The first chunk is the screen: its matches get the labels.
+        self.label_matches();
 
         if is_first && self.activate_search_results && self.directed_search.is_none() && self.reflow_result_pos.is_none() {
             if !self.results.is_empty() {
@@ -709,6 +723,7 @@ impl CopyRenderable {
             next
         });
         if next.is_none() {
+            self.label_matches_pending = false;
             if let Some(index)=self.reflow_result_pos.take() {
                 if !self.results.is_empty() {self.activate_match_number(index.min(self.results.len()-1));}
             } else if let Some(forward)=self.directed_search.filter(|_|self.activate_search_results && self.result_pos.is_none()) {
@@ -1608,6 +1623,31 @@ impl CopyRenderable {
         self.sneak_marks.clear();
         self.sneak_labels.clear();
         self.sneak_rest.clear();
+        self.match_labels = false;
+        self.window.invalidate();
+    }
+
+    /// LabelMatches: a label on each search match of the screen (when the
+    /// results of the screen are there).
+    fn label_matches(&mut self) {
+        if !self.label_matches_pending || self.results.is_empty() {
+            return;
+        }
+        self.label_matches_pending = false;
+        let dims = self.delegate.get_dimensions();
+        let top = self.viewport.unwrap_or(dims.physical_top);
+        let bottom = top + dims.viewport_rows as isize;
+        let mut shown: Vec<(StableRowIndex, usize)> = self.results.iter()
+            .filter(|r| r.start_y >= top && r.start_y < bottom)
+            .map(|r| (r.start_y, r.start_x)).collect();
+        shown.sort();
+        shown.dedup();
+        self.sneak_clear();
+        for (label, (y, x)) in MATCH_LABELS.chars().zip(shown) {
+            self.sneak_labels.push((label, y, x));
+            self.sneak_mark(y, x..x + 1, Some(label));
+        }
+        self.match_labels = !self.sneak_labels.is_empty();
         self.window.invalidate();
     }
 
@@ -1702,6 +1742,24 @@ impl CopyRenderable {
     fn sneak_label_key(&mut self, key: KeyCode, mods: KeyModifiers) -> Option<KeyAssignment> {
         let deferred = self.sneak_deferred.take();
         let plain = mods == KeyModifiers::NONE || mods == KeyModifiers::SHIFT;
+        if self.match_labels {
+            // A label (Shift: O) selects its match and opens it; any other
+            // key, Escape too, does what it does.
+            if let KeyCode::Char(c) = key {
+                let label = self.sneak_labels.iter().find(|l| l.0 == c.to_ascii_lowercase()).copied();
+                if let (true, Some((_, y, x))) = (plain, label) {
+                    let found = self.results.iter().position(|r| r.start_y == y && r.start_x == x);
+                    self.sneak_clear();
+                    if let Some(index) = found {
+                        self.activate_match_number(index);
+                        self.label_open = Some(c.is_ascii_uppercase() || mods == KeyModifiers::SHIFT);
+                    }
+                    return None;
+                }
+            }
+            self.sneak_clear();
+            return deferred;
+        }
         match key {
             KeyCode::Char(c) if plain && (c == ':' || self.sneak_labels.iter().any(|l| l.0 == c)) => {
                 let target = if c == ':' { self.sneak_labels.first() } else { self.sneak_labels.iter().find(|l| l.0 == c) };
@@ -1852,6 +1910,18 @@ impl Pane for CopyOverlay {
                 // The key that ended label mode does what it does.
                 let pane_id = self.delegate.pane_id();
                 render.window.notify(TermWindowNotif::PerformAssignment { pane_id, assignment, tx: None });
+            }
+            if let Some(upper) = render.label_open.take() {
+                // A match label: copy mode's o (O) on the selected match.
+                let pane_id = self.delegate.pane_id();
+                render.window.notify(TermWindowNotif::Apply(Box::new(move |term_window| {
+                    let key = if upper { 'O' } else { 'o' };
+                    if let Some(assignment) = term_window.copy_mode_assignment(key, upper) {
+                        if let Some(window) = term_window.window.as_ref() {
+                            window.notify(TermWindowNotif::PerformAssignment { pane_id, assignment, tx: None });
+                        }
+                    }
+                })));
             }
             return Ok(());
         }
@@ -2059,6 +2129,8 @@ impl Pane for CopyOverlay {
                     VimWord { motion, big } => render.vim_word(motion, *big),
                     Paragraph { forward } => render.paragraph(*forward),
                     ReselectLast => render.reselect_last(),
+                    // The results come later (the search runs in chunks).
+                    LabelMatches => render.label_matches_pending = true,
                     GPrefix => render.pending_g = true,
                     ExitAtBottom => render.exit_at_bottom = true,
                     JumpAgain => render.jump_again(false),

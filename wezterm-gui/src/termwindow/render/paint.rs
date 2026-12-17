@@ -258,17 +258,20 @@ impl crate::TermWindow {
         }
 
         let floating_panes = self.get_floating_panes_to_render();
+        // The tab's image viewer is the lowest popup (sublayer 0): the popup
+        // panes go over it.
+        let first_popup = usize::from(self.image_viewer_index().is_some());
         // One more sublayer above the popups for the zoom out animation.
         self.render_state
             .as_ref()
             .unwrap()
-            .retain_floating_sublayers(floating_panes.len() + 1);
+            .retain_floating_sublayers(first_popup + floating_panes.len() + 1);
         let floating_layers = (0..floating_panes.len())
             .map(|order| {
                 self.render_state
                     .as_ref()
                     .unwrap()
-                    .layer_for_zindex_and_sublayer(2, order)
+                    .layer_for_zindex_and_sublayer(2, first_popup + order)
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
         // A pane overlay (click copy, quick select) shows its indicator in the
@@ -421,7 +424,7 @@ impl crate::TermWindow {
             // Zoom out: a rectangle shrinks from the whole tab to the pane's
             // place, filled with its background, its text held at the bottom
             // left corner (a top pane's prompt goes up with its bottom edge).
-            let layer = self.render_state.as_ref().unwrap().layer_for_zindex_and_sublayer(2, floating_count)?;
+            let layer = self.render_state.as_ref().unwrap().layer_for_zindex_and_sublayer(2, first_popup + floating_count)?;
             let mut unzoom_layers = layer.quad_allocator();
             let mut buffer = crate::quad::HeapQuadAllocator::default();
             self.paint_pane(&pos, &mut crate::quad::TripleLayerQuadAllocator::Heap(&mut buffer)).context("paint_pane")?;
