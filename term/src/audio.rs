@@ -16,7 +16,9 @@
 use std::collections::HashMap;
 use std::io::Write;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
+use std::sync::{Arc, RwLock};
 
 pub const OSC_CODE: &[u8] = b"7377";
 /// Chunks queued for a player; at 20 ms per chunk this is ~2.5 s.
@@ -24,7 +26,38 @@ const QUEUE_CHUNKS: usize = 128;
 /// Upper bound for one decoded chunk (1 s of 8 channel 96 kHz s16).
 const MAX_CHUNK: usize = 96_000 * 8 * 2;
 
+/// What a tap (the GUI's screen recorder) receives from every audio stream
+/// of the process. The key tells the streams apart (stream ids are only
+/// unique in one terminal).
+pub enum TapEvent<'a> {
+    /// PCM s16le, interleaved.
+    Data { rate: u32, channels: u32, pcm: &'a [u8] },
+    /// The program ended the stream: the rest plays out.
+    End,
+    /// The stream stopped at once.
+    Stop,
+}
+
+pub type Tap = Arc<dyn Fn(u64, TapEvent) + Send + Sync>;
+
+static TAP: RwLock<Option<Tap>> = RwLock::new(None);
+static NEXT_KEY: AtomicU64 = AtomicU64::new(1);
+
+/// Sets (or with None removes) the tap that gets a copy of all audio.
+pub fn set_tap(tap: Option<Tap>) {
+    *TAP.write().unwrap() = tap;
+}
+
+fn tap(key: u64, event: TapEvent) {
+    if let Some(tap) = TAP.read().unwrap().as_ref() {
+        tap(key, event);
+    }
+}
+
 struct Stream {
+    key: u64,
+    rate: u32,
+    channels: u32,
     child: Child,
     tx: Option<SyncSender<Vec<u8>>>,
     dropped: usize,
@@ -151,6 +184,9 @@ impl AudioStreams {
                         self.streams.insert(
                             id,
                             Stream {
+                                key: NEXT_KEY.fetch_add(1, Ordering::Relaxed),
+                                rate,
+                                channels,
                                 child,
                                 tx: Some(tx),
                                 dropped: 0,
@@ -166,6 +202,14 @@ impl AudioStreams {
                     return;
                 };
                 if let Some(tx) = &stream.tx {
+                    tap(
+                        stream.key,
+                        TapEvent::Data {
+                            rate: stream.rate,
+                            channels: stream.channels,
+                            pcm: &data,
+                        },
+                    );
                     match tx.try_send(data) {
                         Ok(()) => {}
                         Err(TrySendError::Full(_)) => {
@@ -182,6 +226,7 @@ impl AudioStreams {
             }
             Some("e") => {
                 if let Some(mut stream) = self.streams.remove(&id) {
+                    tap(stream.key, TapEvent::End);
                     // Closing the queue ends the writer, then the player's
                     // stdin: it plays what it has and exits.
                     stream.tx.take();
@@ -197,6 +242,7 @@ impl AudioStreams {
 
     fn stop(&mut self, id: u32) {
         if let Some(mut stream) = self.streams.remove(&id) {
+            tap(stream.key, TapEvent::Stop);
             stream.tx.take();
             let _ = stream.child.kill();
             std::thread::spawn(move || {

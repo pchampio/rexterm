@@ -619,12 +619,17 @@ function M.apply(config, wezterm, module_dir)
     local before
     for i=#windows,1,-1 do call(p,'session.move_window',{window_id=windows[i].window_id,before_window_id=before});before=windows[i].window_id end
   end)
+  -- R: record this window to an mp4 file (what it shows, images and popups
+  -- included, and the OSC 7377 audio). R again or Ctrl-Shift-r stops.
+  actions.R=callback(function(w,p)
+    if w:recording() then w:stop_recording() else w:start_recording() end
+  end)
   local menu
   do
     local entries={{'p','Python'},{'c','env activate'}, {},
       {'n','Nvitop'},{'h','Btop'},{'\\','Port forwards'},{'T','Tailscale connect'}, {},
       {'M','Windows mosaic'},{'t','Switch client'},{'L','Switch window'},{'_','Break pane'},{'j','Join Pane'},{'r','Rename session'},{'d','Detach client'}, {},
-      {'f','Find in pane extrakto/fzf'},{'F','Find in pane thumbs/hints'},{'g','Find path:line in pane'},{'b','Select previous command'},{'B','Open last output in nvim'},{'P','Capture pane'}, {},
+      {'f','Find in pane extrakto/fzf'},{'F','Find in pane thumbs/hints'},{'g','Find path:line in pane'},{'b','Select previous command'},{'B','Open last output in nvim'},{'P','Capture pane'},{'R','Record window (mp4)'}, {},
       {'<','Swap Pane Up'},{'>','Swap Pane Down'},{'m','Mark'},{'s','Swap Marked pane'},{'S','Swap Marked window'}, {},
       {'k','Kill Pane'},{'K','Kill Window'}, {},{'q','Close menu'}}
     menu=callback(function(w,p)
@@ -644,6 +649,7 @@ function M.apply(config, wezterm, module_dir)
         local key,label=e[1],e[2] or ''
         local action=key and actions[key]
         if key=='m' and c and mark and mark.block_id==c.block_id then label='Unmark' end
+        if key=='R' and w:recording() then label='Stop recording' end
         if key and unavailable[key] then action=nil end
         if key=='K' and not c then action=act.CloseCurrentTab{confirm=false} end
         items[#items+1]={label=label,key=key,action=action}
@@ -1001,6 +1007,18 @@ function M.apply(config, wezterm, module_dir)
       status.downloaded(wezterm,w,{path})
     end
   end)
+  -- The end of a recording (prefix a R): its file gets the Done button
+  -- (a click shows it in its folder), like a download.
+  wezterm.on('recording-finished',function(w)
+    local result=w:recording_result()
+    if not result then return end
+    if result.path then
+      status.message(wezterm,w,'Recording saved to '..result.path)
+      status.downloaded(wezterm,w,{result.path})
+    else
+      status.message(wezterm,w,'Recording failed: '..tostring(result.error))
+    end
+  end)
   wezterm.on('user-var-changed',function(w,p,name,value)
     if name~='WEZTERM_DOWNLOAD' or not context(p) or (value or '')=='' then return end
     local ok,request=pcall(wezterm.json_parse,value)
@@ -1051,5 +1069,18 @@ function M.apply(config, wezterm, module_dir)
       if text=='' then return end
       if not preview_target(w,p,text) then status.message(wezterm,w,'Cannot view '..text) end
     end)}})
+  -- Ctrl-Shift-r stops a recording (prefix a R). Otherwise it keeps the
+  -- action it had before.
+  local record_key,record_fallback='r',nil
+  for i=#config.keys,1,-1 do
+    local b=config.keys[i]
+    if (b.key=='r' or b.key=='R') and (b.mods=='CTRL|SHIFT' or b.mods=='SHIFT|CTRL') then
+      record_key,record_fallback=b.key,record_fallback or b.action
+      table.remove(config.keys,i)
+    end
+  end
+  table.insert(config.keys,{key=record_key,mods='CTRL|SHIFT',action=callback(function(w,p)
+    if w:recording() then w:stop_recording() elseif record_fallback then perform(w,p,record_fallback) end
+  end)})
 end
 return M

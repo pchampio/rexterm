@@ -71,6 +71,7 @@ use wezterm_term::{Alert, Progress, StableRowIndex, TerminalConfiguration, Termi
 
 pub mod agent_panel;
 pub mod image_viewer;
+pub mod recorder;
 pub mod background;
 pub mod box_model;
 pub mod charselect;
@@ -469,6 +470,8 @@ pub struct TermWindow {
     /// Picture viewers (image_viewer.rs), one per tab at most: the active
     /// tab's is shown under its popups.
     pub image_viewers: Vec<image_viewer::ImageViewer>,
+    /// The screen recording of this window (prefix a R).
+    pub recorder: Option<recorder::Recorder>,
     /// The zoom animation: the zoomed pane grows from its place in the
     /// layout (in cells) to the whole tab.
     pub zoom_animation: Option<(mux::pane::PaneId, (usize, usize, usize, usize), std::time::Instant)>,
@@ -820,6 +823,7 @@ impl TermWindow {
             strip_hover: None,
             agent_panel: None,
             image_viewers: Vec::new(),
+            recorder: None,
             zoom_animation: None,
             last_layout: None,
             unzoom_animation: None,
@@ -1205,6 +1209,9 @@ impl TermWindow {
             ),
         );
         self.paint_impl(&mut RenderFrame::Glium(&mut frame));
+        if self.recorder.is_some() {
+            self.recorder_capture(&frame);
+        }
         let present_started = Instant::now();
         let result = window.finish_frame(frame).is_ok();
         log::debug!(target: "tmux_scroll", "present_ms={:.1}", present_started.elapsed().as_secs_f32()*1000.);

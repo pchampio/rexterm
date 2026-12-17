@@ -506,7 +506,16 @@ function M.apply(config, wezterm, module_dir)
     all_buttons[tostring(window:window_id())]=next(buttons) and buttons or nil
     wezterm.GLOBAL.rex_status_buttons=all_buttons
     local outer=buttons.download or buttons.tailscale or buttons.agents
-    local visible=upload or progress or done or right~='' or #stack>0 or tailscale~=''
+    -- A recording (prefix a R): a red REC with its time, left of the
+    -- buttons (they are counted from the right end).
+    local recording=window.recording and window:recording()
+    if recording then
+      local seconds=math.floor(recording.seconds)
+      table.insert(items,1,{Text=string.format(' ● REC %d:%02d ',math.floor(seconds/60),seconds%60)})
+      table.insert(items,1,{Foreground={Color='#fdf6e3'}})
+      table.insert(items,1,{Background={Color='#dc322f'}})
+    end
+    local visible=recording or upload or progress or done or right~='' or #stack>0 or tailscale~=''
     window:set_right_status(visible and wezterm.format(items) or '',outer and outer[2]+1 or 0)
   end)
   -- The name of a process. Claude Code runs a binary named after its

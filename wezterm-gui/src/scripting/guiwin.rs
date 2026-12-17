@@ -152,6 +152,56 @@ impl UserData for GuiWin {
             })));
             Ok(())
         });
+        // Screen recording of this window to an mp4 file (ffmpeg): its
+        // frames and the OSC 7377 audio. {path=FILE} is optional (default
+        // ~/Videos/rexterm-DATE.mp4). Event recording-finished at the end.
+        methods.add_method("start_recording", |_, this, args: Option<mlua::Table>| {
+            let path = match args {
+                Some(args) => args.get::<_, Option<String>>("path")?.map(std::path::PathBuf::from),
+                None => None,
+            };
+            this.window.notify(TermWindowNotif::Apply(Box::new(move |window| {
+                window.start_recording(path);
+            })));
+            Ok(())
+        });
+        methods.add_method("stop_recording", |_, this, _: ()| {
+            this.window.notify(TermWindowNotif::Apply(Box::new(|window| {
+                window.stop_recording();
+            })));
+            Ok(())
+        });
+        // {seconds=N, path=FILE} while this window records, else nil.
+        methods.add_method("recording", |lua, this, _: ()| {
+            let found = crate::termwindow::recorder::RECORDING.lock().unwrap().iter()
+                .find(|(w, _, _)| *w == this.mux_window_id)
+                .map(|(_, started, path)| (started.elapsed().as_secs_f64(), path.clone()));
+            match found {
+                Some((seconds, path)) => {
+                    let table = lua.create_table()?;
+                    table.set("seconds", seconds)?;
+                    table.set("path", path)?;
+                    Ok(Some(table))
+                }
+                None => Ok(None),
+            }
+        });
+        // The end of the last recording: {path=FILE} or {error=TEXT}.
+        methods.add_method("recording_result", |lua, this, _: ()| {
+            let found = crate::termwindow::recorder::RESULT.lock().unwrap().iter()
+                .find(|(w, _)| *w == this.mux_window_id).map(|(_, r)| r.clone());
+            match found {
+                Some(result) => {
+                    let table = lua.create_table()?;
+                    match result {
+                        Ok(path) => table.set("path", path)?,
+                        Err(error) => table.set("error", error)?,
+                    }
+                    Ok(Some(table))
+                }
+                None => Ok(None),
+            }
+        });
         // The file that the image viewer saved last (event image-preview-saved).
         methods.add_method("image_preview_saved", |_, this, _: ()| {
             Ok(crate::termwindow::image_viewer::SAVED.lock().unwrap().iter()
